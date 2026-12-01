@@ -26,8 +26,10 @@ Write by hand on a page that never runs out, then find the note again in a libra
 
 ```bash
 npm install
-npm run dev
+npm run dev        # http://localhost:3000/notes
 ```
+
+Put the variables below in `.env.local` (there is no `.env.example`). Locally, `NEXTAUTH_URL` is `http://localhost:3000/notes/api/auth`, and that callback has to be allowed on the Google OAuth client.
 
 ### Environment variables
 
