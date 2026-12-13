@@ -131,8 +131,17 @@ export function Editor({ id }: { id: string }) {
         if (file.size > 10_000_000) throw new Error('That file is larger than 10 MB.');
         const res = validateImport(JSON.parse(await file.text()));
         if (!res.ok || !res.note) throw new Error(res.error ?? 'Not a notes file.');
+        const body = { elements: res.note.elements, ...(res.note.canvasSettings ? { canvasSettings: res.note.canvasSettings } : {}) };
+        // The server takes at most 5 MB per save; check before creating a note that would stay empty.
+        if (JSON.stringify(body).length > 4_900_000) throw new Error('That note is too large to import. Split it into smaller files.');
         const { id: newId } = await api<{ id: string }>(routes.api.notes(), { method: 'POST', json: { title: `${res.note.title} (imported)` } });
-        await api(routes.api.note(newId), { method: 'PATCH', json: { elements: res.note.elements, ...(res.note.canvasSettings ? { canvasSettings: res.note.canvasSettings } : {}) } });
+        try {
+          await api(routes.api.note(newId), { method: 'PATCH', json: body });
+        } catch (e) {
+          // Don't leave an empty "(imported)" note behind; it goes to Recently deleted, nothing is erased.
+          await api(routes.api.note(newId), { method: 'DELETE' }).catch(() => {});
+          throw e;
+        }
         toast.success(`Imported ${res.note.elements.length} marks`);
         router.push(routes.note(newId));
       } catch (e) {

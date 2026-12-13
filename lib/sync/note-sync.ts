@@ -103,6 +103,8 @@ export class NoteSync {
   private retryDelay = 1000;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private cachedAt = 0;
+  /** Another device wrote since our copy was read; fetch once our own edits are out. */
+  private remoteStale = false;
   private disposed = false;
 
   constructor(readonly noteId: string) {}
@@ -186,6 +188,7 @@ export class NoteSync {
       const server = await api<NoteData>(routes.api.note(this.noteId));
       if (this.disposed) return;
       this.serverCopy = server;
+      if (server.revision >= this.baseRevision) this.remoteStale = false;
       // Revisions only grow; a copy older than our last confirmed save must not move us back.
       this.confirmed = this.confirmed.filter((c) => c.revision > server.revision);
       this.baseRevision = Math.max(server.revision, this.confirmed.at(-1)?.revision ?? 0);
@@ -335,7 +338,9 @@ export class NoteSync {
         json: this.body(batch, meta),
         timeoutMs: 20_000,
       });
-      const otherDeviceWrote = isEdit && res.revision !== this.baseRevision + 1;
+      // baseRevision moves past the other device's write here, so polling would
+      // never notice it: remember it until we are idle enough to fetch.
+      if (isEdit && res.revision !== this.baseRevision + 1) this.remoteStale = true;
       this.baseRevision = res.revision;
       if (isEdit) this.confirmed = [...this.confirmed.slice(-31), { revision: res.revision, batch }];
       this.inflight = null;
@@ -350,7 +355,10 @@ export class NoteSync {
       });
       if (!idle) this.scheduleSave(0);
       else if (Object.keys(this.meta).length) this.scheduleSave(1500); // queued while this save was out
-      if (idle && otherDeviceWrote) void this.fetchServer();
+      if (idle && this.remoteStale) {
+        this.remoteStale = false;
+        void this.fetchServer();
+      }
       // Keep the offline copy close to what the server has (at most every 5 s).
       if (isEdit && this.snap.note && Date.now() - this.cachedAt > 5000) {
         this.cachedAt = Date.now();

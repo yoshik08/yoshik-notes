@@ -116,8 +116,12 @@ function scaleEl(el: CanvasElement, ax: number, ay: number, sx: number, sy: numb
       return { ...el, x: X(el.x), y: Y(el.y), x2: X(el.x2), y2: Y(el.y2) };
     case 'rectangle':
     case 'ellipse':
-    case 'image':
-      return { ...el, x: X(el.x), y: Y(el.y), width: round(el.width * sx), height: round(el.height * sy) };
+    case 'image': {
+      // Dragging a handle past the anchor flips the box: keep x/y at the top-left
+      // and width/height positive (the server refuses images with a negative size).
+      const x1 = X(el.x), x2 = X(el.x + el.width), y1 = Y(el.y), y2 = Y(el.y + el.height);
+      return { ...el, x: Math.min(x1, x2), y: Math.min(y1, y2), width: round(Math.abs(x2 - x1)), height: round(Math.abs(y2 - y1)) };
+    }
     case 'text':
       return { ...el, x: X(el.x), y: Y(el.y), fontSize: Math.max(4, round(el.fontSize * s)), ...(el.width ? { width: round(el.width * Math.abs(sx)) } : {}) };
   }
@@ -346,7 +350,8 @@ export class Engine {
       const removed = new Set(items.filter((i) => !i.after).map((i) => i.id));
       const updated = new Map(items.filter((i) => i.before && i.after).map((i) => [i.id, i.after!]));
       const added = items.filter((i) => !i.before).map((i) => i.after!);
-      this.els = this.els.filter((e) => !removed.has(e.id)).map((e) => updated.get(e.id) ?? e).concat(added);
+      const addedIds = new Set(added.map((e) => e.id));
+      this.els = this.els.filter((e) => !removed.has(e.id) && !addedIds.has(e.id)).map((e) => updated.get(e.id) ?? e).concat(added);
     } else {
       const added = new Set(items.filter((i) => !i.before).map((i) => i.id));
       const reverted = new Map(items.filter((i) => i.before && i.after).map((i) => [i.id, i.before!]));
@@ -365,10 +370,13 @@ export class Engine {
     const deletes: string[] = [];
     for (const it of items) {
       const el = dir === 'forward' ? it.after : it.before;
-      if (el) upserts.push(el);
-      else deletes.push(it.id);
+      // An undo/redo of a change to an element another device has since deleted
+      // does nothing here; it must not bring the element back on the server alone.
+      if (el) {
+        if (this.index.has(el.id)) upserts.push(el);
+      } else deletes.push(it.id);
     }
-    this.hooks.onCommit({ upserts, deletes });
+    if (upserts.length || deletes.length) this.hooks.onCommit({ upserts, deletes });
   }
 
   private afterHistory() {
@@ -599,7 +607,11 @@ export class Engine {
         return;
       }
       if (this.touches.size > 2) return;
-      if (this.st.pencilMode || this.st.tool === 'hand') return this.startPan(e, p);
+      if (this.st.pencilMode || this.st.tool === 'hand') {
+        // A finger (or palm) landing while the pencil is writing must not throw the ink away.
+        if (this.gesture && this.gesture.kind !== 'pan') return;
+        return this.startPan(e, p);
+      }
     }
     if (e.pointerType === 'mouse' && e.button === 1) return this.startPan(e, p);
     if (e.button !== 0 && e.pointerType === 'mouse') return;
@@ -761,6 +773,7 @@ export class Engine {
         }
         break;
       case 'scale': {
+        if (g.sx === 1 && g.sy === 1) break; // a tap on a handle is not an edit
         const update = g.ids.map((id) => this.get(id)).filter((el): el is CanvasElement => !!el).map((el) => scaleEl(el, g.anchor.x, g.anchor.y, g.sx, g.sy));
         this.commit({ update }, g.ids);
         break;

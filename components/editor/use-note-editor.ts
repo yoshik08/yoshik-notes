@@ -92,9 +92,13 @@ export function useNoteEditor(
 
   // A newer copy from the server (or another device) replaces the page; ink in progress is untouched.
   useEffect(() => {
-    const off = sync.onRemote((elements) => engine.load(elements, engine.paper));
+    const off = sync.onRemote((elements) => {
+      engine.load(elements, engine.paper);
+      // The library preview must follow (a restored version arrives with no thumbnail at all).
+      thumbs.markDirty();
+    });
     return off;
-  }, [engine, sync]);
+  }, [engine, sync, thumbs]);
 
   const background = snap.note?.canvasSettings.background === '#000000' ? '#000000' : '#ffffff';
   const pattern = snap.note?.canvasSettings.pattern ?? 'none';

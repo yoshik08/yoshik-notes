@@ -244,3 +244,39 @@ test('keys pressed inside an open menu never edit the page behind it', async ({ 
   await page.keyboard.press('Backspace');
   await expect(canvas).toHaveAttribute('data-marks', '0');
 });
+
+test('flipping an image by dragging a handle past its corner saves, and later ink still saves', async ({ page, context }) => {
+  await signIn(context, { googleId: `flow-flip-${Date.now()}` });
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+  const id = await createNote(context.request, { title: 'Flip', elements: [{ id: 'img1', type: 'image', x: 0, y: 0, width: 200, height: 100, src: png }] });
+  await page.goto(`/notes/${id}`);
+  await expect(page.locator('canvas')).toHaveAttribute('data-marks', '1');
+  const box = (await page.locator('canvas').boundingBox())!;
+  // The writing view centres the image at 100%: it spans the middle 200 x 100 px.
+  const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+  await page.waitForTimeout(300);
+  await page.keyboard.press('v');
+  await page.mouse.click(cx, cy);
+  const revision = async () => (await (await context.request.get(`/notes/api/notes/${id}`)).json()).revision as number;
+  const before = await revision();
+
+  // A tap on a handle is not an edit.
+  await page.mouse.click(cx + 100, cy + 50);
+  await page.waitForTimeout(1200);
+  expect(await revision()).toBe(before);
+
+  // Drag the bottom-right handle up and left, past the opposite corner.
+  await page.mouse.move(cx + 100, cy + 50);
+  await page.mouse.down();
+  for (let i = 1; i <= 10; i++) await page.mouse.move(cx + 100 - 30 * i, cy + 50 - 15 * i);
+  await page.mouse.up();
+  await expect.poll(async () => (await serverElements(context.request, id))[0]?.x, { timeout: 8_000 }).not.toBe(0);
+  const img = (await serverElements(context.request, id))[0];
+  expect(img.width as number).toBeGreaterThan(0);
+  expect(img.height as number).toBeGreaterThan(0);
+
+  // Saving is not stuck behind a refused element.
+  await page.keyboard.press('p');
+  await drawStroke(page, [200, 200], [400, 240]);
+  await expect.poll(async () => (await serverElements(context.request, id)).length, { timeout: 8_000 }).toBe(2);
+});
