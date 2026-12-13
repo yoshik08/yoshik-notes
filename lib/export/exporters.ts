@@ -2,7 +2,32 @@
 
 import type { CanvasElement, NoteDoc } from '@/lib/db/models';
 import { outlineToSvgPath, strokeOutline } from '@/lib/canvas/ink';
-import { inkColor, renderPage, textLines, unionBounds, type Paper } from '@/lib/canvas/scene';
+import { ImageCache, inkColor, renderNotebookPage, renderPage, textLines, unionBounds, type NotebookPaper, type Paper } from '@/lib/canvas/scene';
+import { pageSizeOf } from '@/lib/canvas/pages';
+import { buildPdf, canvasToJpeg, type PdfPage } from './pdf';
+
+/** Every page of a notebook (world elements) as a PDF, at print resolution. */
+export async function exportNotebookPDF(elements: readonly CanvasElement[], paper: NotebookPaper, title: string, onProgress?: (done: number, total: number) => void): Promise<Blob> {
+  const size = pageSizeOf(paper.pageSize);
+  // ~150 dpi: crisp on paper and on screen, small enough for many pages.
+  const scale = Math.min(2, 1600 / size.width);
+  const images = new ImageCache();
+  const pages: PdfPage[] = [];
+  for (let i = 0; i < paper.pages.length; i++) {
+    const canvas = await renderNotebookPage(elements, paper, i, scale, images);
+    pages.push({ jpeg: await canvasToJpeg(canvas), width: canvas.width, height: canvas.height, pointsW: size.points[0], pointsH: size.points[1] });
+    canvas.width = canvas.height = 0; // let iPad Safari reclaim the memory now
+    onProgress?.(i + 1, paper.pages.length);
+    await new Promise((r) => setTimeout(r, 0)); // keep the page responsive between pages
+  }
+  return buildPdf(pages, title);
+}
+
+/** One notebook page as a PNG. */
+export async function exportNotebookPagePNG(elements: readonly CanvasElement[], paper: NotebookPaper, index: number): Promise<Blob> {
+  const canvas = await renderNotebookPage(elements, paper, index, 2);
+  return new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG encoding failed'))), 'image/png'));
+}
 
 export async function exportPNG(elements: CanvasElement[], paper: Paper): Promise<Blob> {
   const canvas = await renderPage(elements, paper, { scale: 2, padding: 32 });
@@ -95,4 +120,35 @@ export function downloadText(text: string, filename: string, mime: string): void
 export function safeFilename(title: string): string {
   const base = title.trim().slice(0, 80) || 'untitled';
   return base.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'untitled';
+}
+
+/** iPad and iPhone (iPadOS reports itself as a Mac with touch). */
+export function isAppleTouch(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
+/**
+ * Hand a finished file to the person. On iPad and iPhone a download from a
+ * home-screen app has nowhere to go, so it opens the share sheet (Save to
+ * Files, AirDrop, Mail…). Elsewhere it downloads.
+ *
+ * Returns 'needs-tap' when the share sheet needs a fresh tap (the export took
+ * long enough that Safari no longer counts the original one).
+ */
+export async function deliver(blob: Blob, filename: string): Promise<'downloaded' | 'shared' | 'cancelled' | 'needs-tap'> {
+  const file = typeof File !== 'undefined' ? new File([blob], filename, { type: blob.type }) : null;
+  if (file && isAppleTouch() && typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: filename });
+      return 'shared';
+    } catch (e) {
+      const name = (e as Error).name;
+      if (name === 'AbortError') return 'cancelled';
+      if (name === 'NotAllowedError') return 'needs-tap';
+      // Anything else: fall back to a download.
+    }
+  }
+  download(blob, filename);
+  return 'downloaded';
 }

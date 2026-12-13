@@ -20,6 +20,8 @@ test('signed in: dashboard -> open note -> back -> new note, all under /notes', 
   await expect(page.getByText('Navigation check').first()).toBeVisible();
 
   await page.getByRole('button', { name: /new note/i }).first().click();
+  await page.getByRole('radio', { name: /whiteboard/i }).click();
+  await page.getByRole('button', { name: 'Create whiteboard' }).click();
   await expect(page).toHaveURL(/\/notes\/[0-9a-f]{24}$/);
   await expect(page.locator('canvas')).toBeVisible();
 

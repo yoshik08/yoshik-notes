@@ -12,6 +12,7 @@ import {
 import { HttpError } from '@/lib/http';
 import { nanoid } from '@/lib/id';
 import { checkElement, checkElements } from '@/lib/notes/validate';
+import { checkNotebook, pickNotebook, type NotebookSettings, type PageTemplate, type PageSize, TEMPLATE_SET } from '@/lib/canvas/pages';
 import type { ElementOps } from '@/lib/notes/ops';
 
 // The notes store: every read and write of a note goes through here, scoped
@@ -56,12 +57,15 @@ export function parseId(id: string): ObjectId {
   }
 }
 
-/** Old notes stored a pattern name as the background; read both shapes. */
-export function normalizeSettings(raw: Partial<CanvasSettings> | undefined | null): Required<Pick<CanvasSettings, 'background'>> & { pattern: PagePattern | 'none' } {
+/** Old notes stored a pattern name as the background; read both shapes. Notebook fields pass through when valid. */
+export function normalizeSettings(
+  raw: Partial<CanvasSettings> | undefined | null,
+): Required<Pick<CanvasSettings, 'background'>> & { pattern: PagePattern | 'none' } & Partial<NotebookSettings> {
   const bg = raw?.background;
-  if (bg && PATTERNS.has(bg)) return { background: '#ffffff', pattern: bg as PagePattern };
+  const notebook = raw ? pickNotebook(raw as Record<string, unknown>) : null;
+  if (bg && PATTERNS.has(bg)) return { background: '#ffffff', pattern: bg as PagePattern, ...notebook };
   const pattern = raw?.pattern && PATTERNS.has(raw.pattern) ? (raw.pattern as PagePattern) : 'none';
-  return { background: bg === '#000000' ? '#000000' : '#ffffff', pattern };
+  return { background: bg === '#000000' ? '#000000' : '#ffffff', pattern, ...notebook };
 }
 
 function serialize(note: NoteDoc) {
@@ -119,17 +123,40 @@ export async function listNotes(owner: string, opts: { trash?: boolean } = {}) {
     revision: n.revision ?? 1,
     elementCount: n.elementCount as number,
     text: (n.text as string).trim(),
-    ...normalizeSettings(n.canvasSettings),
+    ...summarySettings(n.canvasSettings),
     thumbAt: n.thumbAt instanceof Date ? n.thumbAt.getTime() : null,
     deletedAt: n.deletedAt ?? null,
   }));
 }
 
-export async function createNote(owner: string, rawTitle: unknown) {
+/** The library needs the paper and, for notebooks, the page count: not the page list. */
+function summarySettings(raw: Partial<CanvasSettings> | undefined) {
+  const { pages, pageSize, layout, ...rest } = normalizeSettings(raw);
+  return layout === 'pages' ? { ...rest, layout, pageSize, pageCount: pages?.length ?? 1 } : rest;
+}
+
+export interface NewNoteOptions {
+  /** A notebook of pages instead of an infinite page. */
+  notebook?: { template?: unknown; pageSize?: unknown; background?: unknown };
+}
+
+export async function createNote(owner: string, rawTitle: unknown, opts: NewNoteOptions = {}) {
   let title = 'Untitled';
   if (typeof rawTitle === 'string' && rawTitle.trim()) title = rawTitle.trim().slice(0, 200);
+  const doc = newNote(owner, title);
+  if (opts.notebook) {
+    const nb = opts.notebook;
+    const template = typeof nb.template === 'string' && TEMPLATE_SET.has(nb.template) ? (nb.template as PageTemplate) : 'ruled';
+    const pageSize: PageSize = nb.pageSize === 'letter' ? 'letter' : 'a4';
+    doc.canvasSettings = {
+      background: nb.background === '#000000' ? '#000000' : '#ffffff',
+      layout: 'pages',
+      pageSize,
+      pages: [{ id: nanoid(10), template }],
+    };
+  }
   const { notes } = await collections();
-  const result = await notes.insertOne(newNote(owner, title));
+  const result = await notes.insertOne(doc);
   return { id: result.insertedId.toString(), title };
 }
 
@@ -183,7 +210,11 @@ function parseSettings(raw: unknown): CanvasSettings {
   const bgOk = s && (s.background === '#ffffff' || s.background === '#000000' || PATTERNS.has(String(s.background)));
   const patternOk = s && (s.pattern === undefined || s.pattern === 'none' || PATTERNS.has(String(s.pattern)));
   if (!bgOk || !patternOk) throw new HttpError(400, { error: 'Invalid canvasSettings' });
-  return s.pattern === undefined ? { background: s.background! } : { background: s.background!, pattern: s.pattern };
+  const problem = checkNotebook(s as Record<string, unknown>);
+  if (problem) throw new HttpError(400, { error: 'Invalid canvasSettings', detail: problem });
+  const base: CanvasSettings = s.pattern === undefined ? { background: s.background! } : { background: s.background!, pattern: s.pattern };
+  const notebook = pickNotebook(s as Record<string, unknown>);
+  return notebook ? { ...base, ...notebook } : base;
 }
 
 function parseThumb(raw: unknown) {

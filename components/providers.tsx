@@ -6,6 +6,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { Toaster } from '@/components/ui/sonner';
 import { routes } from '@/lib/routes';
 import { setTextFamily } from '@/lib/canvas/scene';
+import { registerServiceWorker } from '@/lib/offline';
 
 // The single SessionProvider for the app — do not nest another one below it.
 export function Providers({ children }: { children: ReactNode }) {
@@ -16,6 +17,11 @@ export function Providers({ children }: { children: ReactNode }) {
     // Typed text on the canvas uses the interface face.
     const family = getComputedStyle(document.body).fontFamily;
     if (family) setTextFamily(family);
+    registerServiceWorker();
+    // iPad Safari zooms the whole app on a pinch over the toolbars; the page handles its own pinch.
+    const stop = (e: Event) => e.preventDefault();
+    document.addEventListener('gesturestart', stop);
+    return () => document.removeEventListener('gesturestart', stop);
   }, []);
 
   return (

@@ -34,7 +34,7 @@ function pump() {
 async function work({ id, done }: { id: string; done: Done }) {
   try {
     const note = await api<NoteData>(routes.api.note(id), { timeoutMs: 30_000 });
-    if (!note.elements.length) return;
+    if (!note.elements.length && note.canvasSettings.layout !== 'pages') return;
     const { renderThumbnail } = await import('@/lib/canvas/scene');
     const url = await renderThumbnail(note.elements, note.canvasSettings);
     if (!url) return;

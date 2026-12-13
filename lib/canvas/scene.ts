@@ -1,6 +1,7 @@
 import type { CanvasElement, StrokeElement } from '@/lib/db/models';
 import { strokePath } from './ink';
 import type { Camera } from './camera';
+import { PAGE_GAP, addTileRect, drawTemplate, pageIndexAtY, pageRect, pageSizeOf, pageTop, type PageDef, type PageRect, type PageSize } from './pages';
 
 // Drawing a page: paper, pattern, and elements. Shared by the live canvas,
 // thumbnails, and PNG export, so what you see is what you export.
@@ -8,6 +9,61 @@ import type { Camera } from './camera';
 export interface Paper {
   background: '#ffffff' | '#000000';
   pattern: 'none' | 'dots' | 'grid' | 'ruled';
+  /** Notebooks: fixed-size pages, one under another (see pages.ts). */
+  layout?: 'pages';
+  pageSize?: PageSize;
+  pages?: PageDef[];
+}
+
+export type NotebookPaper = Paper & { layout: 'pages'; pages: PageDef[] };
+
+export const isNotebook = (p: Paper | null | undefined): p is NotebookPaper => p?.layout === 'pages' && Array.isArray(p.pages) && p.pages.length > 0;
+
+/** Every page's rectangle, in world coordinates. */
+export function pageRects(paper: NotebookPaper): PageRect[] {
+  return paper.pages.map((_, i) => pageRect(i, paper.pageSize));
+}
+
+// ------------------------------------------------------------------ notebook storage <-> world
+
+/** Move an element vertically (all of its points). */
+export function shiftY(el: CanvasElement, dy: number): CanvasElement {
+  if (!dy) return el;
+  const r = (n: number) => Math.round(n * 100) / 100;
+  switch (el.type) {
+    case 'stroke':
+      return { ...el, y: r(el.y + dy), points: el.points.map((p) => ({ ...p, y: r(p.y + dy) })) };
+    case 'line':
+    case 'arrow':
+      return { ...el, y: r(el.y + dy), y2: r(el.y2 + dy) };
+    default:
+      return { ...el, y: r(el.y + dy) };
+  }
+}
+
+/** A stored notebook element (y from its page's top) placed in the world. Unknown pages read as page 1. */
+export function toWorld(el: CanvasElement, paper: Paper, index?: Map<string, number>): CanvasElement {
+  if (!isNotebook(paper) || !el.page) return el;
+  const i = index ? index.get(el.page) : paper.pages.findIndex((p) => p.id === el.page);
+  return shiftY(el, pageTop(i == null || i < 0 ? 0 : i, paper.pageSize));
+}
+
+/** A world element as stored: on the page under its centre, y from that page's top. */
+export function toStored(el: CanvasElement, paper: Paper): CanvasElement {
+  if (!isNotebook(paper)) return el;
+  const b = elementBounds(el);
+  const i = pageIndexAtY(b.y + b.height / 2, paper.pageSize, paper.pages.length);
+  return { ...shiftY(el, -pageTop(i, paper.pageSize)), page: paper.pages[i].id };
+}
+
+export function pageIndexMap(paper: Paper) {
+  return new Map((paper.pages ?? []).map((p, i) => [p.id, i]));
+}
+
+export function storedToWorld(elements: CanvasElement[], paper: Paper): CanvasElement[] {
+  if (!isNotebook(paper)) return elements;
+  const index = pageIndexMap(paper);
+  return elements.map((el) => toWorld(el, paper, index));
 }
 
 export interface Rect {
@@ -248,10 +304,21 @@ export interface DrawOptions {
   fading?: Set<string>;
   /** Elements to skip (being dragged, drawn separately). */
   hidden?: Set<string>;
+  /** Notebooks: ink shows only on paper. */
+  clip?: PageRect[];
+}
+
+/** Clip the context to the pages (no-op for an infinite page). */
+export function clipToPages(ctx: CanvasRenderingContext2D, clip: PageRect[] | undefined) {
+  if (!clip) return;
+  ctx.beginPath();
+  for (const r of clip) ctx.rect(r.x, r.y, r.width, r.height);
+  ctx.clip();
 }
 
 /** Paper colour and pattern, drawn in screen space so lines stay crisp at any zoom. */
-export function drawPaper(ctx: CanvasRenderingContext2D, cam: Camera, w: number, h: number, paper: Paper) {
+export function drawPaper(ctx: CanvasRenderingContext2D, cam: Camera, w: number, h: number, paper: Paper, opts: { addTile?: boolean } = {}) {
+  if (isNotebook(paper)) return drawPages(ctx, cam, w, h, paper, opts.addTile ?? false);
   ctx.fillStyle = paper.background === PAPER_DARK ? PAPER_DARK : PAPER_LIGHT;
   ctx.fillRect(0, 0, w, h);
   if (paper.pattern === 'none') return;
@@ -285,6 +352,53 @@ export function drawPaper(ctx: CanvasRenderingContext2D, cam: Camera, w: number,
       ctx.lineTo(w, Y);
     }
     ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/** Notebook: black ground, then each visible page with its template. Context is in screen space. */
+function drawPages(ctx: CanvasRenderingContext2D, cam: Camera, w: number, h: number, paper: NotebookPaper, addTile: boolean) {
+  const dark = paper.background === PAPER_DARK;
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, w, h);
+  const view = { x: cam.x - w / 2 / cam.zoom, y: cam.y - h / 2 / cam.zoom, width: w / cam.zoom, height: h / cam.zoom };
+  const s = pageSizeOf(paper.pageSize);
+  const first = Math.max(0, Math.floor(view.y / (s.height + PAGE_GAP)));
+  const last = Math.min(paper.pages.length - 1, Math.floor((view.y + view.height) / (s.height + PAGE_GAP)));
+  ctx.save();
+  ctx.translate(w / 2 - cam.x * cam.zoom, h / 2 - cam.y * cam.zoom);
+  ctx.scale(cam.zoom, cam.zoom);
+  const px = 1 / cam.zoom;
+  for (let i = first; i <= last; i++) {
+    const r = pageRect(i, paper.pageSize);
+    ctx.fillStyle = dark ? PAPER_DARK : PAPER_LIGHT;
+    ctx.fillRect(r.x, r.y, r.width, r.height);
+    drawTemplate(ctx, r, paper.pages[i].template, dark, px);
+    if (dark) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+      ctx.lineWidth = px;
+      ctx.strokeRect(r.x - px / 2, r.y - px / 2, r.width + px, r.height + px);
+    }
+  }
+  if (addTile) {
+    const t = addTileRect(paper.pages.length, paper.pageSize);
+    if (t.y < view.y + view.height) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+      ctx.lineWidth = 1.5 * px;
+      ctx.setLineDash([6 * px, 6 * px]);
+      const rad = 10;
+      ctx.beginPath();
+      ctx.roundRect(t.x, t.y, t.width, t.height, rad);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(255,255,255,0.62)';
+      const cx = t.x + t.width / 2, cy = t.y + t.height / 2;
+      const fs = Math.max(13 * px, 15);
+      ctx.font = `500 ${fs}px ${textFamily}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('+  Add page', cx, cy);
+    }
   }
   ctx.restore();
 }
@@ -386,11 +500,14 @@ export function drawElement(ctx: CanvasRenderingContext2D, el: CanvasElement, op
 
 /** All elements in z-order; the context must already carry the world transform. */
 export function drawElements(ctx: CanvasRenderingContext2D, elements: CanvasElement[], opts: DrawOptions) {
+  ctx.save();
+  clipToPages(ctx, opts.clip);
   for (const el of elements) {
     if (opts.hidden?.has(el.id)) continue;
     if (opts.viewport && !intersects(elementBounds(el), opts.viewport)) continue;
     drawElement(ctx, el, opts);
   }
+  ctx.restore();
 }
 
 /** Render a whole page to a new canvas (thumbnails and PNG export). */
@@ -435,7 +552,13 @@ export const THUMB = { width: 480, height: 320 } as const;
  * viewport (the thumbnail is shown object-fit: contain there). Used so the
  * enlarger transition dissolves into the page without a jump.
  */
-export function thumbnailCamera(elements: CanvasElement[], viewW: number, viewH: number): Camera | null {
+export function thumbnailCamera(elements: CanvasElement[], viewW: number, viewH: number, paper?: Paper): Camera | null {
+  if (isNotebook(paper)) {
+    if (!viewW || !viewH) return null;
+    const c = notebookThumbCamera(paper);
+    const s = Math.min(viewW / THUMB.width, viewH / THUMB.height);
+    return { ...c, zoom: c.zoom * s };
+  }
   const content = unionBounds(elements);
   if (!content || !viewW || !viewH) return null;
   const pad = Math.min(THUMB.width, THUMB.height) * 0.08;
@@ -444,13 +567,57 @@ export function thumbnailCamera(elements: CanvasElement[], viewW: number, viewH:
   return { x: content.x + content.width / 2, y: content.y + content.height / 2, zoom: Math.min(8, Math.max(0.1, zoom * s)) };
 }
 
+/** A notebook's frame shows its first page, whole, on the black ground. */
+function notebookThumbCamera(paper: NotebookPaper): Camera {
+  const r = pageRect(0, paper.pageSize);
+  const zoom = (THUMB.height * 0.9) / r.height;
+  return { x: 0, y: r.y + r.height / 2, zoom };
+}
+
+/** One notebook page (world elements) as its own canvas, at `scale` pixels per world unit. */
+export async function renderNotebookPage(elements: readonly CanvasElement[], paper: NotebookPaper, index: number, scale: number, images = new ImageCache()): Promise<HTMLCanvasElement> {
+  const r = pageRect(index, paper.pageSize);
+  const on = elements.filter((el) => intersects(elementBounds(el), r));
+  await images.ready(on.filter((e): e is Extract<CanvasElement, { type: 'image' }> => e.type === 'image').map((e) => e.src));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(r.width * scale));
+  canvas.height = Math.max(1, Math.round(r.height * scale));
+  const ctx = canvas.getContext('2d')!;
+  const dark = paper.background === PAPER_DARK;
+  ctx.fillStyle = dark ? PAPER_DARK : PAPER_LIGHT;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(scale, 0, 0, scale, -r.x * scale, -r.y * scale);
+  drawTemplate(ctx, r, paper.pages[index]?.template ?? 'blank', dark, 1 / scale);
+  drawElements(ctx, on, { paper, images, clip: [r] });
+  return canvas;
+}
+
+async function renderNotebookThumb(elements: CanvasElement[], paper: NotebookPaper): Promise<HTMLCanvasElement> {
+  const images = new ImageCache();
+  const cam = notebookThumbCamera(paper);
+  const r = pageRect(0, paper.pageSize);
+  const on = elements.filter((el) => intersects(elementBounds(el), r));
+  await images.ready(on.filter((e): e is Extract<CanvasElement, { type: 'image' }> => e.type === 'image').map((e) => e.src));
+  const canvas = document.createElement('canvas');
+  canvas.width = THUMB.width;
+  canvas.height = THUMB.height;
+  const ctx = canvas.getContext('2d')!;
+  // Only page 1: the top of page 2 would peek in under it.
+  drawPaper(ctx, cam, THUMB.width, THUMB.height, { ...paper, pages: paper.pages.slice(0, 1) });
+  ctx.setTransform(cam.zoom, 0, 0, cam.zoom, THUMB.width / 2 - cam.x * cam.zoom, THUMB.height / 2 - cam.y * cam.zoom);
+  drawElements(ctx, on, { paper, images, clip: [r] });
+  return canvas;
+}
+
 /** The server keeps previews up to 96 KB; as a data URL that is about 128,000 characters. */
 const THUMB_MAX_CHARS = 125_000;
 
 /** A small preview image for the library (3:2, like a frame of film). Null if it can't be made small enough. */
-export async function renderThumbnail(elements: CanvasElement[], paper: Paper): Promise<string | null> {
+export async function renderThumbnail(elements: CanvasElement[], paper: Paper, opts: { world?: boolean } = {}): Promise<string | null> {
   try {
-    const canvas = await renderPage(elements, paper, THUMB);
+    const canvas = isNotebook(paper)
+      ? await renderNotebookThumb(opts.world ? elements : storedToWorld(elements, paper), paper)
+      : await renderPage(elements, paper, THUMB);
     const webp = canvas.toDataURL('image/webp', 0.82);
     if (webp.startsWith('data:image/webp') && webp.length < THUMB_MAX_CHARS) return webp;
     for (const quality of [0.82, 0.6, 0.4]) {

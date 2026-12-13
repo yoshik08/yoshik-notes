@@ -6,6 +6,7 @@ import { SignOutIcon, TrashSimpleIcon } from '@phosphor-icons/react';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { routes } from '@/lib/routes';
+import { forgetAccount } from '@/lib/offline';
 
 export function AccountMenu() {
   const { data } = useSession();
@@ -33,7 +34,12 @@ export function AccountMenu() {
               Recently deleted
             </Link>
           </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => void signOut({ callbackUrl: routes.home() })}>
+          <DropdownMenuItem
+            onSelect={() => {
+              forgetAccount();
+              void signOut({ callbackUrl: routes.home() });
+            }}
+          >
             <SignOutIcon />
             Sign out
           </DropdownMenuItem>

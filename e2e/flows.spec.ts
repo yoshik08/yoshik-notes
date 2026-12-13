@@ -14,6 +14,8 @@ test('create from the library, title it, draw, reload: everything is still there
   await signIn(context, { googleId: `flow-create-${Date.now()}` });
   await page.goto('/notes');
   await page.getByRole('button', { name: /new note/i }).first().click();
+  await page.getByRole('radio', { name: /whiteboard/i }).click();
+  await page.getByRole('button', { name: 'Create whiteboard' }).click();
   await expect(page).toHaveURL(/\/notes\/[0-9a-f]{24}$/);
   const id = page.url().split('/').pop()!;
   await expect(page.locator('canvas')).toBeVisible();

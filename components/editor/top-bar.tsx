@@ -12,11 +12,16 @@ import {
   CornersOutIcon,
   DotsThreeOutlineIcon,
   DownloadSimpleIcon,
+  FileIcon,
+  SquaresFourIcon,
   TrashIcon,
   UploadSimpleIcon,
   WarningCircleIcon,
 } from '@phosphor-icons/react';
-import type { Paper } from '@/lib/canvas/scene';
+import type { Engine } from '@/lib/canvas/engine';
+import { PAGE_TEMPLATES, type PageTemplate } from '@/lib/canvas/pages';
+import type { NotebookPaper, Paper } from '@/lib/canvas/scene';
+import { PageMenuItems } from './pages-panel';
 import type { SyncSnapshot } from '@/lib/sync/note-sync';
 import { Kbd } from '@/components/ui/kbd';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -39,11 +44,11 @@ import { cn } from '@/lib/utils';
 import { shortcut } from '@/lib/keys';
 
 export interface NoteMenuActions {
-  setPaper(p: Paper): void;
+  setPaper(p: Pick<Paper, 'background' | 'pattern'>): void;
   fit(): void;
   actualSize(): void;
   history(): void;
-  exportAs(kind: 'png' | 'svg' | 'json'): void;
+  exportAs(kind: 'png' | 'svg' | 'json' | 'pdf' | 'page-png'): void;
   importJson(): void;
   duplicate(): void;
   trash(): void;
@@ -112,6 +117,11 @@ export function TopBar({
   onRedo,
   paper,
   actions,
+  notebook,
+  engine,
+  page,
+  pagesOpen,
+  onTogglePages,
 }: {
   title: string;
   onTitle: (t: string) => void;
@@ -124,6 +134,12 @@ export function TopBar({
   onRedo: () => void;
   paper: Paper;
   actions: NoteMenuActions;
+  /** Set when the note is a notebook of pages. */
+  notebook: NotebookPaper | null;
+  engine: Engine;
+  page: number;
+  pagesOpen: boolean;
+  onTogglePages: () => void;
 }) {
   return (
     <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start justify-between gap-3 p-3 sm:p-4" style={{ paddingTop: 'max(0.75rem, env(safe-area-inset-top))' }}>
@@ -145,6 +161,24 @@ export function TopBar({
       </div>
 
       <div className="material-dock pointer-events-auto flex items-center gap-0.5 rounded-full p-1">
+        {notebook ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-label="Pages"
+                aria-pressed={pagesOpen}
+                onClick={onTogglePages}
+                className={cn('pressable grid size-10 place-items-center rounded-full text-white/80 hover:bg-white/10 hover:text-white', pagesOpen && 'bg-white/[0.17] text-white')}
+              >
+                <SquaresFourIcon weight={pagesOpen ? 'fill' : 'regular'} className="size-5" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" sideOffset={8}>
+              Pages
+            </TooltipContent>
+          </Tooltip>
+        ) : null}
         <IconButton label="Undo" shortcut={shortcut('Z', { mod: true })} onClick={onUndo} disabled={!canUndo}>
           <ArrowUUpLeftIcon className="size-5" />
         </IconButton>
@@ -162,18 +196,47 @@ export function TopBar({
               <DropdownMenuRadioItem value="#000000">Black</DropdownMenuRadioItem>
             </DropdownMenuRadioGroup>
             <DropdownMenuSeparator />
-            <DropdownMenuLabel>Page</DropdownMenuLabel>
-            <DropdownMenuRadioGroup value={paper.pattern} onValueChange={(v) => actions.setPaper({ ...paper, pattern: v as Paper['pattern'] })}>
-              <DropdownMenuRadioItem value="none">Blank</DropdownMenuRadioItem>
-              <DropdownMenuRadioItem value="dots">Dots</DropdownMenuRadioItem>
-              <DropdownMenuRadioItem value="grid">Grid</DropdownMenuRadioItem>
-              <DropdownMenuRadioItem value="ruled">Lines</DropdownMenuRadioItem>
-            </DropdownMenuRadioGroup>
+            {notebook ? (
+              <DropdownMenuGroup>
+                <DropdownMenuSub>
+                  <DropdownMenuSubTrigger>
+                    <FileIcon />
+                    Page {page + 1}
+                  </DropdownMenuSubTrigger>
+                  <DropdownMenuSubContent className="w-56">
+                    <PageMenuItems engine={engine} paper={notebook} index={page} />
+                  </DropdownMenuSubContent>
+                </DropdownMenuSub>
+                <DropdownMenuSub>
+                  <DropdownMenuSubTrigger>
+                    <SquaresFourIcon />
+                    Template for all pages
+                  </DropdownMenuSubTrigger>
+                  <DropdownMenuSubContent className="w-48">
+                    {PAGE_TEMPLATES.map((t) => (
+                      <DropdownMenuItem key={t.value} onSelect={() => engine.setPageTemplate(null, t.value as PageTemplate)}>
+                        {t.label}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuSubContent>
+                </DropdownMenuSub>
+              </DropdownMenuGroup>
+            ) : (
+              <>
+                <DropdownMenuLabel>Page</DropdownMenuLabel>
+                <DropdownMenuRadioGroup value={paper.pattern} onValueChange={(v) => actions.setPaper({ ...paper, pattern: v as Paper['pattern'] })}>
+                  <DropdownMenuRadioItem value="none">Blank</DropdownMenuRadioItem>
+                  <DropdownMenuRadioItem value="dots">Dots</DropdownMenuRadioItem>
+                  <DropdownMenuRadioItem value="grid">Grid</DropdownMenuRadioItem>
+                  <DropdownMenuRadioItem value="ruled">Lines</DropdownMenuRadioItem>
+                </DropdownMenuRadioGroup>
+              </>
+            )}
             <DropdownMenuSeparator />
             <DropdownMenuGroup>
               <DropdownMenuItem onSelect={actions.fit}>
                 <CornersOutIcon />
-                Fit to screen
+                {notebook ? 'Fit page' : 'Fit to screen'}
                 <DropdownMenuShortcut>{shortcut('0', { mod: true })}</DropdownMenuShortcut>
               </DropdownMenuItem>
               <DropdownMenuItem onSelect={actions.history}>
@@ -186,8 +249,17 @@ export function TopBar({
                   Export
                 </DropdownMenuSubTrigger>
                 <DropdownMenuSubContent>
-                  <DropdownMenuItem onSelect={() => actions.exportAs('png')}>Image (PNG)</DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => actions.exportAs('svg')}>Vector (SVG)</DropdownMenuItem>
+                  {notebook ? (
+                    <>
+                      <DropdownMenuItem onSelect={() => actions.exportAs('pdf')}>All pages (PDF)</DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => actions.exportAs('page-png')}>Page {page + 1} (PNG)</DropdownMenuItem>
+                    </>
+                  ) : (
+                    <>
+                      <DropdownMenuItem onSelect={() => actions.exportAs('png')}>Image (PNG)</DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => actions.exportAs('svg')}>Vector (SVG)</DropdownMenuItem>
+                    </>
+                  )}
                   <DropdownMenuItem onSelect={() => actions.exportAs('json')}>Editable file (JSON)</DropdownMenuItem>
                 </DropdownMenuSubContent>
               </DropdownMenuSub>

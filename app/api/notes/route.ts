@@ -7,13 +7,14 @@ export const GET = withOwner(async (owner, req) => {
   return Response.json({ notes: await listNotes(owner, { trash }) });
 });
 
-// POST /api/notes — create a note; body { title? } is optional
+// POST /api/notes — create a note; body { title?, notebook? { template, pageSize, background } } is optional
 export const POST = withOwner(async (owner, req) => {
-  let title: unknown;
+  let body: { title?: unknown; notebook?: unknown } = {};
   try {
-    title = ((await req.json()) as { title?: unknown }).title;
+    body = ((await req.json()) as typeof body) ?? {};
   } catch {
     /* no body = default title */
   }
-  return Response.json(await createNote(owner, title), { status: 201 });
+  const notebook = body.notebook && typeof body.notebook === 'object' ? (body.notebook as Record<string, unknown>) : undefined;
+  return Response.json(await createNote(owner, body.title, { notebook }), { status: 201 });
 });

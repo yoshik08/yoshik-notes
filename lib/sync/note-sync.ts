@@ -2,6 +2,7 @@ import { api, ApiError } from '@/lib/api';
 import { routes } from '@/lib/routes';
 import { applyOps } from '@/lib/notes/ops';
 import type { AppState, CanvasElement, PagePattern } from '@/lib/db/models';
+import type { PageDef, PageSize } from '@/lib/canvas/pages';
 import * as journal from './journal';
 
 // One note's lifecycle on the client: load (cache first, then server, then
@@ -15,6 +16,9 @@ import * as journal from './journal';
 export interface PageSettings {
   background: '#ffffff' | '#000000';
   pattern: PagePattern | 'none';
+  layout?: 'pages';
+  pageSize?: PageSize;
+  pages?: PageDef[];
 }
 
 export interface NoteData {
@@ -84,7 +88,7 @@ const POLL_MS = 30_000;
 export class NoteSync {
   private snap: SyncSnapshot = { load: 'loading', save: 'saved', message: null, note: null, fromCache: false, lastSavedAt: null };
   private listeners = new Set<() => void>();
-  private remoteListeners = new Set<(elements: CanvasElement[]) => void>();
+  private remoteListeners = new Set<(elements: CanvasElement[], settings: PageSettings) => void>();
   private pending = emptyBatch();
   private inflight: Batch | null = null;
   private inflightDone: Promise<void> | null = null;
@@ -120,7 +124,7 @@ export class NoteSync {
   getSnapshot = () => this.snap;
 
   /** Called when the server copy replaces what the editor shows (initial load or another device). */
-  onRemote(fn: (elements: CanvasElement[]) => void) {
+  onRemote(fn: (elements: CanvasElement[], settings: PageSettings) => void) {
     this.remoteListeners.add(fn);
     return () => {
       this.remoteListeners.delete(fn);
@@ -200,7 +204,7 @@ export class NoteSync {
       const composed = this.compose(server);
       const wasShowing = this.snap.note;
       this.set({ load: 'ready', fromCache: false, note: composed, message: this.snap.save === 'offline' ? null : this.snap.message });
-      if (wasShowing) for (const l of this.remoteListeners) l(composed.elements);
+      if (wasShowing) for (const l of this.remoteListeners) l(composed.elements, composed.canvasSettings);
       void journal.writeCachedDoc({ ...server, cachedAt: Date.now() });
       if (!batchIsEmpty(this.pending)) this.scheduleSave(0);
       else if (this.snap.save === 'offline') this.set({ save: 'saved', message: null });

@@ -4,16 +4,21 @@ import { CameraMotion, MAX_ZOOM, MIN_ZOOM, fitCamera, rubberZoom, screenToWorld,
 import { liveStrokePath, strokeOutline, outlineToSvgPath } from './ink';
 import {
   ImageCache,
+  clipToPages,
   drawElement,
   drawElements,
   drawPaper,
   elementBounds,
   hitTest,
   intersects,
+  isNotebook,
+  shiftY,
   unionBounds,
+  type NotebookPaper,
   type Paper,
   type Rect,
 } from './scene';
+import { PAGE_GAP, addTileRect, onPage, pageIndexAtY, pageRect, pageSizeOf, pageTop, type PageDef, type PageRect, type PageTemplate } from './pages';
 
 // The editor engine: the only thing that changes a page. Every edit goes
 // through commit(), so undo/redo covers everything and sync gets exact
@@ -53,11 +58,19 @@ export interface EngineState {
   elementCount: number;
   /** A page has been loaded into the engine. */
   loaded: boolean;
+  /** Notebooks: the page in the middle of the view (0-based) and how many there are. */
+  page: number;
+  pageCount: number;
+  /** Bumps whenever what the pages show changes (page previews redraw on it). */
+  rev: number;
 }
 
 export interface Change {
+  /** Elements as stored (notebooks: y from their page's top). */
   upserts: CanvasElement[];
   deletes: string[];
+  /** The page settings changed with this edit (notebook pages, paper colour, pattern). */
+  paper?: Paper;
 }
 
 export interface EngineHooks {
@@ -68,11 +81,17 @@ export interface EngineHooks {
   onPickImage?(at: { x: number; y: number }): void;
 }
 
+/** Element states are kept as stored (page-relative), so they stay right whatever happens to the page order. */
 interface HistoryItem {
   id: string;
   before: CanvasElement | null;
   beforeIndex: number;
   after: CanvasElement | null;
+}
+
+interface HistoryEntry {
+  items: HistoryItem[];
+  paper?: { before: Paper; after: Paper };
 }
 
 type Gesture =
@@ -82,12 +101,18 @@ type Gesture =
   | { kind: 'lasso'; pointerId: number; points: { x: number; y: number }[]; additive: boolean }
   | { kind: 'move'; pointerId: number; start: { x: number; y: number }; dx: number; dy: number; ids: string[]; moved: boolean }
   | { kind: 'scale'; pointerId: number; anchor: { x: number; y: number }; start: { x: number; y: number }; box: Rect; sx: number; sy: number; ids: string[] }
-  | { kind: 'pan'; pointerId: number; last: { x: number; y: number }; samples: { x: number; y: number; t: number }[] };
+  | { kind: 'pan'; pointerId: number; last: { x: number; y: number }; samples: { x: number; y: number; t: number }[] }
+  | { kind: 'tap'; pointerId: number; start: { x: number; y: number } };
 
 const GREASE = '#ff4d3a';
 const HANDLE_HIT = 22;
 
 const SHAPES = new Set<Tool>(['line', 'arrow', 'rectangle', 'ellipse']);
+/** Tools that put something on paper: in a notebook they only start on a page. */
+const MARKING = new Set<Tool>(['pen', 'highlighter', 'line', 'arrow', 'rectangle', 'ellipse', 'text', 'image']);
+/** Screen space kept clear above page 1 (top bar) and below the last page (dock). */
+const TOP_PAD = 76;
+const BOTTOM_PAD = 104;
 const round = (n: number) => Math.round(n * 100) / 100;
 
 // ------------------------------------------------------------------ element transforms
@@ -191,8 +216,8 @@ export class Engine {
   private hover: { x: number; y: number } | null = null;
   private spaceHeld = false;
 
-  private undoStack: HistoryItem[][] = [];
-  private redoStack: HistoryItem[][] = [];
+  private undoStack: HistoryEntry[] = [];
+  private redoStack: HistoryEntry[] = [];
   private listeners = new Set<() => void>();
   private st: EngineState;
 
@@ -211,6 +236,9 @@ export class Engine {
       panning: false,
       elementCount: 0,
       loaded: false,
+      page: 0,
+      pageCount: 0,
+      rev: 0,
     };
   }
 
@@ -294,17 +322,56 @@ export class Engine {
   private reindex() {
     this.index.clear();
     this.els.forEach((el, i) => this.index.set(el.id, i));
-    if (this.st.elementCount !== this.els.length) this.set({ elementCount: this.els.length });
+    this.set({ elementCount: this.els.length, rev: this.st.rev + 1 });
   }
 
-  /** Replace the whole page (load, or a newer copy from the server). Keeps history ids valid. */
+  get notebook(): NotebookPaper | null {
+    return isNotebook(this.paper) ? this.paper : null;
+  }
+
+  private pageIndex(paper: Paper = this.paper) {
+    return new Map((paper.pages ?? []).map((p, i) => [p.id, i]));
+  }
+
+  /** A stored element placed in the world under `paper` (unknown pages read as page 1). */
+  private worldOf(el: CanvasElement, paper: Paper = this.paper, index?: Map<string, number>): CanvasElement {
+    if (!isNotebook(paper) || !el.page) return el;
+    const i = (index ?? this.pageIndex(paper)).get(el.page);
+    return shiftY(el, pageTop(i ?? 0, paper.pageSize));
+  }
+
+  /** A world element as stored, on the page it is tagged with. */
+  private storedOf(el: CanvasElement | null, paper: Paper = this.paper, index?: Map<string, number>): CanvasElement | null {
+    if (!el || !isNotebook(paper) || !el.page) return el;
+    const i = (index ?? this.pageIndex(paper)).get(el.page);
+    return shiftY(el, -pageTop(i ?? 0, paper.pageSize));
+  }
+
+  /** Tag a world element with the page under its centre. */
+  private onItsPage(el: CanvasElement): CanvasElement {
+    const nb = this.notebook;
+    if (!nb) return el;
+    const b = elementBounds(el);
+    const id = nb.pages[pageIndexAtY(b.y + b.height / 2, nb.pageSize, nb.pages.length)].id;
+    return el.page === id ? el : { ...el, page: id };
+  }
+
+  /** Every element as stored (JSON export). */
+  storedElements(): CanvasElement[] {
+    const index = this.pageIndex();
+    return this.els.map((el) => this.storedOf(el, this.paper, index)!);
+  }
+
+  /** Replace the whole page (load, or a newer copy from the server). Elements arrive as stored. Keeps history ids valid. */
   load(elements: CanvasElement[], paper: Paper, view?: Camera | null) {
-    this.els = elements.slice();
-    this.reindex();
     this.paper = paper;
-    if (view) this.cam = view;
+    const index = this.pageIndex(paper);
+    this.els = isNotebook(paper) ? elements.map((el) => this.onItsPage(this.worldOf(el, paper, index))) : elements.slice();
+    this.reindex();
+    if (view) this.cam = this.clampCam(view);
     const sel = this.st.selection.filter((id) => this.index.has(id));
     this.set({ selection: sel, loaded: true, zoom: this.cam.zoom });
+    this.updatePage();
     this.invalidate();
   }
 
@@ -313,8 +380,28 @@ export class Engine {
     this.hooks = { ...this.hooks, ...hooks };
   }
 
+  /** New page settings from outside the history (the server, another device). */
   setPaper(paper: Paper) {
-    this.paper = paper;
+    this.applyPaper(paper);
+  }
+
+  /** Switch page settings, moving every element to where its page now is. */
+  private applyPaper(next: Paper) {
+    const prev = this.paper;
+    this.paper = next;
+    const sameOrder =
+      isNotebook(prev) === isNotebook(next) &&
+      prev.pageSize === next.pageSize &&
+      (prev.pages?.length ?? 0) === (next.pages?.length ?? 0) &&
+      (prev.pages ?? []).every((p, i) => p.id === next.pages![i].id);
+    if (!sameOrder && isNotebook(next)) {
+      const before = this.pageIndex(prev), after = this.pageIndex(next);
+      this.els = this.els.map((el) => this.worldOf(this.storedOf(el, prev, before)!, next, after));
+      this.reindex();
+    }
+    if (isNotebook(next)) this.cam = this.clampCam(this.cam);
+    this.set({ rev: this.st.rev + 1 });
+    this.updatePage();
     this.invalidate();
   }
 
@@ -323,41 +410,50 @@ export class Engine {
     return i == null ? undefined : this.els[i];
   }
 
-  /** Apply an edit, record it for undo, and report it to sync. */
-  commit(edit: { add?: CanvasElement[]; update?: CanvasElement[]; remove?: string[] }, select?: string[]) {
+  /**
+   * Apply an edit, record it for undo, and report it to sync. Elements are in
+   * world coordinates; a new `paper` (page list, colour) is applied first, so
+   * added and updated elements are placed against the new page layout.
+   */
+  commit(edit: { add?: CanvasElement[]; update?: CanvasElement[]; remove?: string[] }, select?: string[], paper?: Paper) {
+    const paperChange = paper && JSON.stringify(paper) !== JSON.stringify(this.paper) ? { before: this.paper, after: paper } : undefined;
+    if (paperChange) this.applyPaper(paperChange.after);
     const items: HistoryItem[] = [];
     for (const id of edit.remove ?? []) {
       const i = this.index.get(id);
-      if (i != null) items.push({ id, before: this.els[i], beforeIndex: i, after: null });
+      if (i != null) items.push({ id, before: this.storedOf(this.els[i]), beforeIndex: i, after: null });
     }
     for (const el of edit.update ?? []) {
       const i = this.index.get(el.id);
-      if (i != null) items.push({ id: el.id, before: this.els[i], beforeIndex: i, after: el });
+      if (i != null) items.push({ id: el.id, before: this.storedOf(this.els[i]), beforeIndex: i, after: this.storedOf(this.onItsPage(el)) });
     }
-    for (const el of edit.add ?? []) items.push({ id: el.id, before: null, beforeIndex: -1, after: el });
-    if (!items.length) return;
+    for (const el of edit.add ?? []) items.push({ id: el.id, before: null, beforeIndex: -1, after: this.storedOf(this.onItsPage(el)) });
+    if (!items.length && !paperChange) return;
+    const entry: HistoryEntry = { items, paper: paperChange };
     this.apply(items, 'forward');
-    this.undoStack.push(items);
+    this.undoStack.push(entry);
     if (this.undoStack.length > 300) this.undoStack.shift();
     this.redoStack = [];
     if (select) this.set({ selection: select });
     this.afterHistory();
-    this.report(items, 'forward');
+    this.report(entry, 'forward');
   }
 
   private apply(items: HistoryItem[], dir: 'forward' | 'back') {
+    const index = this.pageIndex();
+    const world = (el: CanvasElement) => this.worldOf(el, this.paper, index);
     if (dir === 'forward') {
       const removed = new Set(items.filter((i) => !i.after).map((i) => i.id));
-      const updated = new Map(items.filter((i) => i.before && i.after).map((i) => [i.id, i.after!]));
-      const added = items.filter((i) => !i.before).map((i) => i.after!);
+      const updated = new Map(items.filter((i) => i.before && i.after).map((i) => [i.id, world(i.after!)]));
+      const added = items.filter((i) => !i.before).map((i) => world(i.after!));
       const addedIds = new Set(added.map((e) => e.id));
       this.els = this.els.filter((e) => !removed.has(e.id) && !addedIds.has(e.id)).map((e) => updated.get(e.id) ?? e).concat(added);
     } else {
       const added = new Set(items.filter((i) => !i.before).map((i) => i.id));
-      const reverted = new Map(items.filter((i) => i.before && i.after).map((i) => [i.id, i.before!]));
+      const reverted = new Map(items.filter((i) => i.before && i.after).map((i) => [i.id, world(i.before!)]));
       const next = this.els.filter((e) => !added.has(e.id)).map((e) => reverted.get(e.id) ?? e);
       for (const it of items.filter((i) => i.before && !i.after).sort((a, b) => a.beforeIndex - b.beforeIndex)) {
-        next.splice(Math.min(it.beforeIndex, next.length), 0, it.before!);
+        next.splice(Math.min(it.beforeIndex, next.length), 0, world(it.before!));
       }
       this.els = next;
     }
@@ -365,10 +461,10 @@ export class Engine {
     this.invalidate();
   }
 
-  private report(items: HistoryItem[], dir: 'forward' | 'back') {
+  private report(entry: HistoryEntry, dir: 'forward' | 'back') {
     const upserts: CanvasElement[] = [];
     const deletes: string[] = [];
-    for (const it of items) {
+    for (const it of entry.items) {
       const el = dir === 'forward' ? it.after : it.before;
       // An undo/redo of a change to an element another device has since deleted
       // does nothing here; it must not bring the element back on the server alone.
@@ -376,7 +472,8 @@ export class Engine {
         if (this.index.has(el.id)) upserts.push(el);
       } else deletes.push(it.id);
     }
-    if (upserts.length || deletes.length) this.hooks.onCommit({ upserts, deletes });
+    const paper = entry.paper ? (dir === 'forward' ? entry.paper.after : entry.paper.before) : undefined;
+    if (upserts.length || deletes.length || paper) this.hooks.onCommit({ upserts, deletes, ...(paper ? { paper } : {}) });
   }
 
   private afterHistory() {
@@ -386,22 +483,163 @@ export class Engine {
 
   undo() {
     this.cancelGesture();
-    const items = this.undoStack.pop();
-    if (!items) return;
-    this.apply(items, 'back');
-    this.redoStack.push(items);
+    const entry = this.undoStack.pop();
+    if (!entry) return;
+    if (entry.paper) this.applyPaper(entry.paper.before);
+    this.apply(entry.items, 'back');
+    this.redoStack.push(entry);
     this.afterHistory();
-    this.report(items, 'back');
+    this.report(entry, 'back');
   }
 
   redo() {
     this.cancelGesture();
-    const items = this.redoStack.pop();
-    if (!items) return;
-    this.apply(items, 'forward');
-    this.undoStack.push(items);
+    const entry = this.redoStack.pop();
+    if (!entry) return;
+    if (entry.paper) this.applyPaper(entry.paper.after);
+    this.apply(entry.items, 'forward');
+    this.undoStack.push(entry);
     this.afterHistory();
-    this.report(items, 'forward');
+    this.report(entry, 'forward');
+  }
+
+  // ---------------------------------------------------------------- paper and pages
+
+  /** Paper colour or pattern (undoable). */
+  changePaper(patch: Partial<Pick<Paper, 'background' | 'pattern'>>) {
+    this.commit({}, undefined, { ...this.paper, ...patch });
+  }
+
+  private pagesWith(pages: PageDef[]): NotebookPaper {
+    return { ...(this.paper as NotebookPaper), pages };
+  }
+
+  private idsOnPage(i: number) {
+    const id = this.notebook?.pages[i]?.id;
+    return id ? this.els.filter((el) => el.page === id).map((el) => el.id) : [];
+  }
+
+  /** Insert a page at position `at` (0-based); returns its index. */
+  insertPage(at: number, template?: PageTemplate) {
+    const nb = this.notebook;
+    if (!nb) return -1;
+    const i = Math.max(0, Math.min(nb.pages.length, at));
+    const t = template ?? nb.pages[Math.max(0, i - 1)]?.template ?? 'ruled';
+    const pages = nb.pages.slice();
+    pages.splice(i, 0, { id: nanoid(10), template: t });
+    this.commit({}, [], this.pagesWith(pages));
+    return i;
+  }
+
+  duplicatePage(i: number) {
+    const nb = this.notebook;
+    if (!nb || !nb.pages[i]) return;
+    const sourceIds = new Set(this.idsOnPage(i));
+    const pages = nb.pages.slice();
+    pages.splice(i + 1, 0, { id: nanoid(10), template: nb.pages[i].template });
+    const step = pageSizeOf(nb.pageSize).height + PAGE_GAP;
+    // Copies are placed after the new page list is applied: page i stays put, the copy is one page down.
+    const copies = this.els.filter((el) => sourceIds.has(el.id)).map((el) => ({ ...shiftY(el, step), id: nanoid(), page: undefined }) as CanvasElement);
+    this.commit({ add: copies }, [], this.pagesWith(pages));
+  }
+
+  /** Delete a page and its ink (undoable). The last page is cleared instead. */
+  deletePage(i: number) {
+    const nb = this.notebook;
+    if (!nb || !nb.pages[i]) return;
+    if (nb.pages.length === 1) return this.clearPage(0);
+    const remove = this.idsOnPage(i);
+    this.commit({ remove }, [], this.pagesWith(nb.pages.filter((_, k) => k !== i)));
+  }
+
+  clearPage(i: number) {
+    const remove = this.idsOnPage(i);
+    if (remove.length) this.commit({ remove }, []);
+  }
+
+  movePage(from: number, to: number) {
+    const nb = this.notebook;
+    if (!nb || !nb.pages[from] || to < 0 || to >= nb.pages.length || from === to) return;
+    const pages = nb.pages.slice();
+    const [p] = pages.splice(from, 1);
+    pages.splice(to, 0, p);
+    this.commit({}, [], this.pagesWith(pages));
+  }
+
+  /** Change one page's template, or every page's (`index` null). */
+  setPageTemplate(index: number | null, template: PageTemplate) {
+    const nb = this.notebook;
+    if (!nb) return;
+    this.commit({}, undefined, this.pagesWith(nb.pages.map((p, k) => (index === null || k === index ? { ...p, template } : p))));
+  }
+
+  /** The page in the middle of the view. */
+  private updatePage() {
+    const nb = this.notebook;
+    const count = nb ? nb.pages.length : 0;
+    const page = nb ? pageIndexAtY(this.cam.y, nb.pageSize, count) : 0;
+    if (page !== this.st.page || count !== this.st.pageCount) this.set({ page, pageCount: count });
+  }
+
+  /** Zoom that fits a page's width to the screen (never larger than 125%). */
+  private pageWidthZoom() {
+    const nb = this.notebook;
+    if (!nb || !this.w) return 1;
+    return Math.max(MIN_ZOOM, Math.min(1.25, (this.w - (this.w < 700 ? 16 : 40)) / pageSizeOf(nb.pageSize).width));
+  }
+
+  /** The camera with page i's top just under the top bar. */
+  pageCamera(i: number, zoom?: number): Camera {
+    const nb = this.notebook;
+    if (!nb) return this.cam;
+    const z = zoom ?? (this.cam.zoom < this.pageWidthZoom() * 0.6 ? this.pageWidthZoom() : this.cam.zoom);
+    const top = pageTop(Math.max(0, Math.min(nb.pages.length - 1, i)), nb.pageSize);
+    return this.clampCam({ x: 0, y: top + (this.h / 2 - TOP_PAD) / z, zoom: z });
+  }
+
+  /** Glide to page i (0-based). */
+  goToPage(i: number, animate = true) {
+    const target = this.pageCamera(i);
+    if (animate) {
+      this.motion.animateTo(this.cam, target, 0.45);
+      this.requestRender();
+    } else this.setCam(target);
+  }
+
+  /** Notebooks: keep the pages on screen (the ground around them is not a place to wander). */
+  private clampCam(c: Camera): Camera {
+    const nb = this.notebook;
+    if (!nb || !this.w || !this.h) return c;
+    const s = pageSizeOf(nb.pageSize);
+    const z = c.zoom;
+    const halfW = this.w / 2 / z, halfH = this.h / 2 / z;
+    const side = 24 / z;
+    // Each axis: when the pages are larger than the view, no further than their edges;
+    // when they fit, anywhere that keeps them all in view.
+    const within = (v: number, a: number, b: number) => Math.max(Math.min(a, b), Math.min(Math.max(a, b), v));
+    const x = within(c.x, -s.width / 2 - side + halfW, s.width / 2 + side - halfW);
+    const tile = addTileRect(nb.pages.length, nb.pageSize);
+    const y = within(c.y, -TOP_PAD / z + halfH, tile.y + tile.height + BOTTOM_PAD / z - halfH);
+    return x === c.x && y === c.y ? c : { ...c, x, y };
+  }
+
+  private visiblePages(): PageRect[] | undefined {
+    const nb = this.notebook;
+    if (!nb) return undefined;
+    const v = this.viewport();
+    const s = pageSizeOf(nb.pageSize);
+    const first = Math.max(0, Math.floor(v.y / (s.height + PAGE_GAP)));
+    const last = Math.min(nb.pages.length - 1, Math.floor((v.y + v.height) / (s.height + PAGE_GAP)));
+    const out: PageRect[] = [];
+    for (let i = first; i <= last; i++) out.push(pageRect(i, nb.pageSize));
+    return out;
+  }
+
+  private inAddTile(w: { x: number; y: number }) {
+    const nb = this.notebook;
+    if (!nb) return false;
+    const t = addTileRect(nb.pages.length, nb.pageSize);
+    return w.x >= t.x && w.x <= t.x + t.width && w.y >= t.y && w.y <= t.y + t.height;
   }
 
   // ---------------------------------------------------------------- tools & ink
@@ -534,13 +772,14 @@ export class Engine {
   }
 
   private setCam(c: Camera) {
-    this.cam = c;
-    if (Math.abs(this.st.zoom - c.zoom) > 0.0005) this.set({ zoom: c.zoom });
+    this.cam = this.clampCam(c);
+    if (Math.abs(this.st.zoom - this.cam.zoom) > 0.0005) this.set({ zoom: this.cam.zoom });
+    if (this.notebook) this.updatePage();
     this.requestRender();
   }
 
   zoomBy(factor: number, at?: { x: number; y: number }, response = 0.38) {
-    const target = zoomAround(this.cam, at?.x ?? this.w / 2, at?.y ?? this.h / 2, factor, this.w, this.h);
+    const target = this.clampCam(zoomAround(this.cam, at?.x ?? this.w / 2, at?.y ?? this.h / 2, factor, this.w, this.h));
     this.motion.animateTo(this.cam, target, response);
     this.requestRender();
   }
@@ -551,12 +790,20 @@ export class Engine {
 
   /** Glide the view somewhere (interruptible by any gesture). */
   glideTo(c: Camera) {
-    this.motion.animateTo(this.cam, c, 0.6);
+    this.motion.animateTo(this.cam, this.clampCam(c), 0.6);
     this.requestRender();
   }
 
   fit(animate = true) {
-    const target = fitCamera(unionBounds(this.els), this.w, this.h);
+    const nb = this.notebook;
+    let target: Camera;
+    if (nb) {
+      // A notebook fits the page you are on, whole, between the top bar and the dock.
+      const r = pageRect(this.st.page, nb.pageSize);
+      const avail = Math.max(120, this.h - TOP_PAD - BOTTOM_PAD);
+      const zoom = Math.max(MIN_ZOOM, Math.min((this.w - 40) / r.width, avail / r.height));
+      target = this.clampCam({ x: 0, y: r.y + r.height / 2 - (TOP_PAD + avail / 2 - this.h / 2) / zoom, zoom });
+    } else target = fitCamera(unionBounds(this.els), this.w, this.h);
     if (animate) {
       this.motion.animateTo(this.cam, target);
       this.requestRender();
@@ -565,6 +812,7 @@ export class Engine {
 
   /** The writing view: content centred at 100% (or fitted if it is larger than the screen). */
   homeCamera(): Camera {
+    if (this.notebook) return this.pageCamera(0, this.pageWidthZoom());
     const b = unionBounds(this.els);
     if (!b) return { x: 0, y: 0, zoom: 1 };
     const fitted = fitCamera(b, this.w, this.h);
@@ -607,6 +855,18 @@ export class Engine {
         return;
       }
       if (this.touches.size > 2) return;
+    }
+    // Notebooks: the "Add page" tile under the last page (a tap; a drag still scrolls).
+    if (!this.gesture && (e.pointerType !== 'mouse' || e.button === 0) && this.inAddTile(this.toWorld(p))) {
+      try {
+        this.canvas.setPointerCapture(e.pointerId);
+      } catch {
+        /* pointer already gone */
+      }
+      this.gesture = { kind: 'tap', pointerId: e.pointerId, start: p };
+      return;
+    }
+    if (e.pointerType === 'touch') {
       if (this.st.pencilMode || this.st.tool === 'hand') {
         // A finger (or palm) landing while the pencil is writing must not throw the ink away.
         if (this.gesture && this.gesture.kind !== 'pan') return;
@@ -625,6 +885,9 @@ export class Engine {
     }
     const w = this.toWorld(p);
     const tool: Tool = e.pointerType === 'pen' && (e.buttons & 32) ? 'eraser' : this.st.tool;
+    // Notebooks: ink starts only on paper. Off the page, a drag moves the view instead.
+    const nb = this.notebook;
+    if (nb && MARKING.has(tool) && onPage(w.x, w.y, nb.pageSize, nb.pages.length) < 0) return this.startPan(e, p);
     switch (tool) {
       case 'pen':
       case 'highlighter':
@@ -725,6 +988,14 @@ export class Engine {
         g.sy = Math.abs(sy) < 0.02 ? 0.02 * Math.sign(sy || 1) : sy;
         break;
       }
+      case 'tap': {
+        if (Math.hypot(p.x - g.start.x, p.y - g.start.y) > 8) {
+          this.gesture = null;
+          this.startPan(e, g.start);
+          this.onMove(e);
+        }
+        return;
+      }
       case 'pan': {
         const dx = p.x - g.last.x, dy = p.y - g.last.y;
         g.last = p;
@@ -776,6 +1047,14 @@ export class Engine {
         if (g.sx === 1 && g.sy === 1) break; // a tap on a handle is not an edit
         const update = g.ids.map((id) => this.get(id)).filter((el): el is CanvasElement => !!el).map((el) => scaleEl(el, g.anchor.x, g.anchor.y, g.sx, g.sy));
         this.commit({ update }, g.ids);
+        break;
+      }
+      case 'tap': {
+        const nb = this.notebook;
+        if (nb) {
+          const i = this.insertPage(nb.pages.length);
+          if (i >= 0) this.goToPage(i);
+        }
         break;
       }
       case 'pan': {
@@ -1037,6 +1316,7 @@ export class Engine {
     drawElements(lctx, this.els, {
       paper: this.paper,
       images: this.images,
+      clip: this.visiblePages(),
       viewport: this.viewport(),
       fading: g?.kind === 'erase' ? g.erased : undefined,
       hidden: this.hiddenIds(),
@@ -1055,7 +1335,7 @@ export class Engine {
 
     // Paper is cheap: always fresh, in screen space.
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawPaper(ctx, cam, this.w, this.h, this.paper);
+    drawPaper(ctx, cam, this.w, this.h, this.paper, { addTile: true });
 
     if (this.layerValid && sameCam) {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1074,8 +1354,10 @@ export class Engine {
       ctx.drawImage(layer, 0, 0);
     }
 
-    // Live gesture content in world space.
+    // Live gesture content in world space (on paper only, in a notebook).
     this.worldTransform(ctx);
+    ctx.save();
+    clipToPages(ctx, this.visiblePages());
     const g = this.gesture;
     const opts = { paper: this.paper, images: this.images };
     if (g?.kind === 'stroke') {
@@ -1089,6 +1371,7 @@ export class Engine {
       const el = this.get(id);
       if (el) drawElement(ctx, scaleEl(el, g.anchor.x, g.anchor.y, g.sx, g.sy), opts);
     }
+    ctx.restore();
 
     // Marks and cursors in screen space.
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);

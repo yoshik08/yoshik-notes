@@ -10,13 +10,13 @@ const geist = Geist({ subsets: ["latin"], variable: "--font-geist", display: "sw
 
 export const metadata: Metadata = {
   title: { default: "notes", template: "%s · notes" },
-  description: "Handwritten notes on an infinite page, in your browser. Made for Apple Pencil.",
+  description: "Handwritten notes and notebooks in your browser. Made for iPad and Apple Pencil.",
   manifest: "/notes/manifest.json",
   applicationName: "notes",
   appleWebApp: { capable: true, title: "notes", statusBarStyle: "black-translucent" },
   icons: {
     icon: [{ url: "/notes/icon.svg", type: "image/svg+xml" }, { url: "/notes/icon-192.png", sizes: "192x192" }],
-    apple: "/notes/icon-192.png",
+    apple: "/notes/apple-touch-icon.png",
   },
   openGraph: {
     title: "notes",

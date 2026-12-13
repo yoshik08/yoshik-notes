@@ -72,8 +72,15 @@ The e2e suite (`e2e/`) is the gate for any change to saving, loading or URLs.
 
 **users**: `_id, googleId, email, name, avatar, createdAt, updatedAt` — indexes `googleId` (unique), `email`
 
-**notes**: `_id, ownerId, title, elements[], appState, canvasSettings { background, pattern }, revision, createdAt, updatedAt, deletedAt, thumb, thumbType, thumbAt` — indexes `ownerId`, `updatedAt`
+**notes**: `_id, ownerId, title, elements[], appState, canvasSettings { background, pattern, layout?, pageSize?, pages? }, revision, createdAt, updatedAt, deletedAt, thumb, thumbType, thumbAt` — indexes `ownerId`, `updatedAt`
 
 **note_versions**: `_id, noteId, ownerId, revision, title, elements[], canvasSettings, reason, createdAt` — one `original` per note is kept for good
 
 **Element types**: stroke, line, arrow, rectangle, ellipse, text, image
+
+## Notebooks (academic notes)
+
+- A note is either a whiteboard (one infinite page) or a notebook: `canvasSettings.layout: 'pages'`, `pageSize: 'a4' | 'letter'`, `pages: [{ id, template }]` (templates: ruled, narrow, grid, dots, cornell, blank). Geometry, templates and validation live in `lib/canvas/pages.ts`.
+- Notebook elements carry `page` (a page id) and store y **from that page's top**. Pages are laid out one under another in the world, so inserting, deleting or reordering pages changes only `pages`; ink is never rewritten. The engine converts stored <-> world (`storedOf` / `worldOf`); undo history keeps stored form; `Change.paper` carries page-list edits to sync.
+- Page actions (insert, duplicate, move, delete, template) are engine methods and undo like any edit. Export: all pages as PDF (`lib/export/pdf.ts`, no dependency), one page as PNG, JSON in stored form.
+- Home-screen app: `public/sw.js` (network-first pages, cache-first `/_next/static`, never `/api`), registered for scope `/notes` (needs the `Service-Worker-Allowed` header in `next.config.ts`). Offline, the last signed-in account opens from its device copies (`lib/offline.ts`). On iPad/iPhone exports go to the share sheet (`deliver()`).

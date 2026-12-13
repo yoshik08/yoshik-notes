@@ -8,9 +8,9 @@ import { toast } from 'sonner';
 import { ArrowCounterClockwiseIcon } from '@phosphor-icons/react';
 import type { CanvasElement } from '@/lib/db/models';
 import type { Tool } from '@/lib/canvas/engine';
-import type { Paper } from '@/lib/canvas/scene';
+import { isNotebook, type Paper } from '@/lib/canvas/scene';
 import { prepareImage } from '@/lib/canvas/images';
-import { exportJSON, exportPNG, exportSVG, download, downloadText, safeFilename } from '@/lib/export/exporters';
+import { deliver, exportJSON, exportNotebookPDF, exportNotebookPagePNG, exportPNG, exportSVG, safeFilename } from '@/lib/export/exporters';
 import { validateImport } from '@/lib/export/importer';
 import { api } from '@/lib/api';
 import { inLayer, isTextField } from '@/lib/keys';
@@ -24,6 +24,7 @@ import { TopBar, type NoteMenuActions } from './top-bar';
 import { useNoteEditor } from './use-note-editor';
 import { VersionsSheet } from './versions-sheet';
 import { ZoomPill } from './zoom-pill';
+import { PagePill, PagesPanel } from './pages-panel';
 
 const CLIP_MARK = 'yoshik-notes/elements@1';
 const TOOL_KEYS: Record<string, Tool> = { v: 'select', p: 'pen', m: 'highlighter', e: 'eraser', h: 'hand', l: 'line', a: 'arrow', r: 'rectangle', o: 'ellipse', t: 'text', i: 'image' };
@@ -38,6 +39,7 @@ export function Editor({ id }: { id: string }) {
   const importRef = useRef<HTMLInputElement>(null);
   const pickAt = useRef<{ x: number; y: number } | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [pagesOpen, setPagesOpen] = useState(false);
   const [opening] = useState<OpeningFrame | null>(() => frameTransition.takeOpening(id));
   const [entered, setEntered] = useState(!opening);
 
@@ -111,14 +113,39 @@ export function Editor({ id }: { id: string }) {
   );
 
   const exportAs = useCallback(
-    async (kind: 'png' | 'svg' | 'json') => {
+    async (kind: 'png' | 'svg' | 'json' | 'pdf' | 'page-png') => {
       const name = safeFilename(title || 'untitled');
       const els = [...engine.elements];
+      const nb = engine.notebook;
+      let progress: string | number | undefined;
       try {
-        if (kind === 'png') download(await exportPNG(els, engine.paper), `${name}.png`);
-        else if (kind === 'svg') downloadText(exportSVG(els, engine.paper), `${name}.svg`, 'image/svg+xml');
-        else downloadText(exportJSON({ title: title || 'Untitled', elements: els, canvasSettings: engine.paper }), `${name}.json`, 'application/json');
+        let blob: Blob;
+        let file: string;
+        if (kind === 'pdf' && nb) {
+          progress = toast.loading('Making the PDF…');
+          blob = await exportNotebookPDF(els, nb, title || 'Untitled', (done, total) => toast.loading(`Making the PDF… ${done} of ${total}`, { id: progress }));
+          toast.dismiss(progress);
+          file = `${name}.pdf`;
+        } else if (kind === 'page-png' && nb) {
+          blob = await exportNotebookPagePNG(els, nb, engine.getState().page);
+          file = `${name}-page-${engine.getState().page + 1}.png`;
+        } else if (kind === 'png') {
+          blob = await exportPNG(els, engine.paper);
+          file = `${name}.png`;
+        } else if (kind === 'svg') {
+          blob = new Blob([exportSVG(els, engine.paper)], { type: 'image/svg+xml;charset=utf-8' });
+          file = `${name}.svg`;
+        } else {
+          // Stored form (notebook marks relative to their page), so an import rebuilds the same pages.
+          blob = new Blob([exportJSON({ title: title || 'Untitled', elements: engine.storedElements(), canvasSettings: engine.paper })], { type: 'application/json;charset=utf-8' });
+          file = `${name}.json`;
+        }
+        const result = await deliver(blob, file);
+        if (result === 'needs-tap') {
+          toast(`${file} is ready`, { duration: 20_000, action: { label: 'Save', onClick: () => void deliver(blob, file) } });
+        }
       } catch (e) {
+        if (progress !== undefined) toast.dismiss(progress);
         toast.error('Export failed', { description: (e as Error).message });
       }
     },
@@ -246,6 +273,10 @@ export function Editor({ id }: { id: string }) {
         engine.deleteSelection();
       } else if (k === 'escape') {
         engine.select([]);
+      } else if (engine.notebook && (k === 'pagedown' || k === 'pageup' || ((k === 'arrowdown' || k === 'arrowup') && !engine.getState().selection.length))) {
+        e.preventDefault();
+        const st = engine.getState();
+        engine.goToPage(Math.max(0, Math.min(st.pageCount - 1, st.page + (k === 'pagedown' || k === 'arrowdown' ? 1 : -1))));
       } else if (k === '[' || k === ']') {
         const kind = engine.getState().tool === 'highlighter' ? 'highlighter' : 'pen';
         const w = engine.getState()[kind].width;
@@ -307,6 +338,7 @@ export function Editor({ id }: { id: string }) {
 
   const ready = snap.load === 'ready' && loaded;
   const pageDark = (paper?.background ?? '#ffffff') === '#000000';
+  const notebook = isNotebook(paper) ? paper : null;
   const cursor = tools.panning ? 'grabbing' : tools.tool === 'hand' ? 'grab' : tools.tool === 'select' ? 'default' : tools.tool === 'text' ? 'text' : tools.tool === 'pen' || tools.tool === 'highlighter' || tools.tool === 'eraser' ? 'none' : 'crosshair';
 
   return (
@@ -348,6 +380,11 @@ export function Editor({ id }: { id: string }) {
               onRedo={() => engine.redo()}
               paper={paper ?? { background: '#ffffff', pattern: 'none' }}
               actions={menu}
+              notebook={notebook}
+              engine={engine}
+              page={tools.page}
+              pagesOpen={pagesOpen}
+              onTogglePages={() => setPagesOpen((o) => !o)}
             />
           </div>
           <div
@@ -364,7 +401,18 @@ export function Editor({ id }: { id: string }) {
           <div className={cn('absolute bottom-0 right-0 z-20 hidden p-4 transition-opacity duration-300 lg:block', entered ? 'opacity-100' : 'opacity-0')} style={{ paddingBottom: 'max(1rem, env(safe-area-inset-bottom))' }}>
             <ZoomPill engine={engine} zoom={tools.zoom} />
           </div>
-          {tools.pencilMode ? (
+          {notebook ? (
+            <>
+              <PagesPanel engine={engine} state={tools} paper={notebook} open={pagesOpen} onClose={() => setPagesOpen(false)} />
+              <div
+                className={cn('absolute bottom-0 left-0 z-20 hidden p-3 transition-opacity duration-300 sm:block sm:p-4', entered && !pagesOpen ? 'opacity-100' : 'pointer-events-none opacity-0')}
+                style={{ paddingBottom: 'max(1rem, env(safe-area-inset-bottom))' }}
+              >
+                <PagePill engine={engine} page={tools.page} count={tools.pageCount} onOpenPages={() => setPagesOpen(true)} />
+              </div>
+            </>
+          ) : null}
+          {tools.pencilMode && !notebook ? (
             <span className={cn('type-edge pointer-events-none absolute bottom-5 left-5 z-10 hidden text-[11.5px] lg:block', pageDark ? 'text-white/45' : 'text-black/45')}>Pencil mode</span>
           ) : null}
         </>

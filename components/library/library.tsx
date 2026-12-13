@@ -23,6 +23,8 @@ import { cn } from '@/lib/utils';
 import { Frame, type FrameActions } from './frame';
 import { frameNumbers, matches, sortNotes, type NoteSummary, type SortKey } from './model';
 import { useNotes } from './use-notes';
+import { offlineAccount } from '@/lib/offline';
+import { NewNoteDialog, createBody, type NewNoteChoice } from './new-note-dialog';
 import { clearLandingInk, takeLandingInk } from '@/components/landing/live-ink';
 
 gsap.registerPlugin(Flip, useGSAP);
@@ -45,7 +47,7 @@ function readSort(): SortKey {
 export function Library({ mode = 'library' }: { mode?: 'library' | 'trash' }) {
   const router = useRouter();
   const { data: session } = useSession();
-  const user = session?.user?.email ?? null;
+  const user = session?.user?.email ?? offlineAccount();
   const notes = useNotes(mode, user);
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<SortKey>(readSort);
@@ -53,6 +55,7 @@ export function Library({ mode = 'library' }: { mode?: 'library' | 'trash' }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [localThumbs, setLocalThumbs] = useState<Record<string, string>>({});
   const [creating, setCreating] = useState(false);
+  const [newOpen, setNewOpen] = useState(false);
   const [purging, setPurging] = useState<NoteSummary | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const gridRef = useRef<HTMLUListElement>(null);
@@ -108,11 +111,13 @@ export function Library({ mode = 'library' }: { mode?: 'library' | 'trash' }) {
     { dependencies: [visibleKey, listFresh], scope: gridRef },
   );
 
-  const newNote = useCallback(async () => {
+  const newNote = useCallback(() => setNewOpen(true), []);
+  const create = useCallback(async (choice: NewNoteChoice) => {
     if (creating) return;
     setCreating(true);
     try {
-      const { id } = await api<{ id: string }>(routes.api.notes(), { method: 'POST', json: { title: 'Untitled' } });
+      const { id } = await api<{ id: string }>(routes.api.notes(), { method: 'POST', json: createBody(choice) });
+      setNewOpen(false);
       router.push(routes.note(id));
     } catch (e) {
       setCreating(false);
@@ -166,7 +171,7 @@ export function Library({ mode = 'library' }: { mode?: 'library' | 'trash' }) {
         }
       } else if (!typing && mode === 'library' && (e.key === 'n' || e.key === 'N') && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
-        void newNote();
+        newNote();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -178,7 +183,7 @@ export function Library({ mode = 'library' }: { mode?: 'library' | 'trash' }) {
       open: (note, frame) => {
         const r = frame?.getBoundingClientRect();
         const img = frame?.querySelector('img')?.getAttribute('src') ?? null;
-        if (r) frameTransition.open({ id: note.id, rect: { x: r.left, y: r.top, width: r.width, height: r.height }, image: img, paper: note.background });
+        if (r) frameTransition.open({ id: note.id, rect: { x: r.left, y: r.top, width: r.width, height: r.height }, image: img, paper: note.layout === 'pages' ? '#000000' : note.background });
         router.push(routes.note(note.id));
       },
       rename: (id, title) => void notes.rename(id, title),
@@ -277,7 +282,7 @@ export function Library({ mode = 'library' }: { mode?: 'library' | 'trash' }) {
               </Button>
             ) : null}
             {!trashMode ? (
-              <Button onClick={() => void newNote()} disabled={creating} className="pressable h-10 rounded-full bg-white px-4 text-[14px] font-semibold text-black hover:bg-white/90">
+              <Button onClick={newNote} disabled={creating} className="pressable h-10 rounded-full bg-white px-4 text-[14px] font-semibold text-black hover:bg-white/90">
                 <PlusIcon weight="bold" data-icon="inline-start" />
                 New note
               </Button>
@@ -323,13 +328,13 @@ export function Library({ mode = 'library' }: { mode?: 'library' | 'trash' }) {
             </div>
           ) : (
             <div className="mx-auto mt-10 grid max-w-3xl items-center gap-8 sm:grid-cols-[1.2fr_1fr]">
-              <button type="button" onClick={() => void newNote()} className="pressable develop group relative block aspect-[3/2] w-full rounded-[3px] bg-white text-left" aria-label="Start your first note">
+              <button type="button" onClick={newNote} className="pressable develop group relative block aspect-[3/2] w-full rounded-[3px] bg-white text-left" aria-label="Start your first note">
                 <span className="type-edge absolute bottom-3 left-4 text-[12px] text-black/50">1</span>
               </button>
               <div>
                 <p className="type-display text-[clamp(28px,4vw,40px)] text-white">A blank frame.</p>
-                <p className="mt-3 max-w-[38ch] text-[15px] leading-relaxed text-text-2">Your first note starts here. Write with Apple Pencil, a finger, or a mouse; the page never runs out.</p>
-                <Button onClick={() => void newNote()} disabled={creating} className="mt-6 h-11 rounded-full bg-white px-5 text-[15px] font-semibold text-black hover:bg-white/90">
+                <p className="mt-3 max-w-[38ch] text-[15px] leading-relaxed text-text-2">Your first note starts here: a notebook of ruled, grid or Cornell pages, or a whiteboard that never runs out. Write with Apple Pencil, a finger, or a mouse.</p>
+                <Button onClick={newNote} disabled={creating} className="mt-6 h-11 rounded-full bg-white px-5 text-[15px] font-semibold text-black hover:bg-white/90">
                   <PlusIcon weight="bold" data-icon="inline-start" />
                   New note
                 </Button>
@@ -407,6 +412,8 @@ export function Library({ mode = 'library' }: { mode?: 'library' | 'trash' }) {
           <CheckCircleIcon className="size-5" />
         </Button>
       </div>
+
+      <NewNoteDialog open={newOpen} onOpenChange={setNewOpen} onCreate={(c) => void create(c)} busy={creating} />
 
       <AlertDialog open={!!purging} onOpenChange={(o) => !o && setPurging(null)}>
         <AlertDialogContent>

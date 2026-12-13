@@ -1,4 +1,5 @@
 import type { Binary, ObjectId } from 'mongodb';
+import type { PageDef, PageSize } from '@/lib/canvas/pages';
 
 // ============ Users ============
 
@@ -30,6 +31,8 @@ interface BaseElement {
   y: number;
   rotation?: number;
   opacity?: number;
+  /** Notebooks only: the page this mark is on; y is then measured from that page's top. */
+  page?: string;
 }
 
 export interface StrokeElement extends BaseElement {
@@ -111,6 +114,10 @@ export interface CanvasSettings {
   background: '#ffffff' | '#000000' | PagePattern;
   /** Added 2026-11: pattern drawn on the paper (optional, additive). */
   pattern?: PagePattern | 'none';
+  /** Added 2026-12: a notebook of fixed-size pages instead of one infinite page. */
+  layout?: 'pages';
+  pageSize?: PageSize;
+  pages?: PageDef[];
 }
 
 export interface AppState {

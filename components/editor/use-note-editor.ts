@@ -1,14 +1,22 @@
 'use client';
 
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { Engine } from '@/lib/canvas/engine';
 import { renderThumbnail, thumbnailCamera, type Paper } from '@/lib/canvas/scene';
 import type { Camera } from '@/lib/canvas/camera';
-import { NoteSync, type NoteData } from '@/lib/sync/note-sync';
+import { NoteSync, type PageSettings } from '@/lib/sync/note-sync';
 
-const paperOf = (note: Pick<NoteData, 'canvasSettings'>): Paper => ({
-  background: note.canvasSettings.background === '#000000' ? '#000000' : '#ffffff',
-  pattern: note.canvasSettings.pattern ?? 'none',
+export const paperOf = (s: PageSettings): Paper => ({
+  background: s.background === '#000000' ? '#000000' : '#ffffff',
+  pattern: s.pattern ?? 'none',
+  ...(s.layout === 'pages' && s.pages?.length ? { layout: 'pages' as const, pageSize: s.pageSize ?? 'a4', pages: s.pages } : {}),
+});
+
+/** What sync stores for a paper. */
+const settingsOf = (p: Paper): PageSettings => ({
+  background: p.background,
+  pattern: p.pattern,
+  ...(p.layout === 'pages' ? { layout: 'pages' as const, pageSize: p.pageSize ?? 'a4', pages: p.pages } : {}),
 });
 
 /** The view the person left the note at, held until the opening transition is done. */
@@ -54,8 +62,8 @@ export function useNoteEditor(
   const [engine] = useState(
     () =>
       new Engine({
-        onCommit: (change) => {
-          sync.applyLocal(change);
+        onCommit: ({ upserts, deletes, paper }) => {
+          sync.applyLocal({ upserts, deletes, ...(paper ? { canvasSettings: settingsOf(paper) } : {}) });
           thumbs.markDirty();
         },
       }),
@@ -83,8 +91,9 @@ export function useNoteEditor(
     const a = note.appState;
     const saved = a && !(a.viewX === 0 && a.viewY === 0 && a.zoom === 1) ? { x: a.viewX, y: a.viewY, zoom: a.zoom } : null;
     // Opened from its frame: start exactly as the thumbnail framed it, then glide to where you left off.
-    const framed = matchThumbnail ? thumbnailCamera(note.elements, engine.size.width, engine.size.height) : null;
-    engine.load(note.elements, paperOf(note), framed ?? saved);
+    const paper = paperOf(note.canvasSettings);
+    const framed = matchThumbnail ? thumbnailCamera(note.elements, engine.size.width, engine.size.height, paper) : null;
+    engine.load(note.elements, paper, framed ?? saved);
     // After the transition, settle where you left off, or at the normal writing view.
     if (framed) savedView.set(saved ?? engine.homeCamera());
     else if (!saved) requestAnimationFrame(() => engine.home());
@@ -92,24 +101,24 @@ export function useNoteEditor(
 
   // A newer copy from the server (or another device) replaces the page; ink in progress is untouched.
   useEffect(() => {
-    const off = sync.onRemote((elements) => {
-      engine.load(elements, engine.paper);
+    const off = sync.onRemote((elements, settings) => {
+      engine.load(elements, paperOf(settings));
       // The library preview must follow (a restored version arrives with no thumbnail at all).
       thumbs.markDirty();
     });
     return off;
   }, [engine, sync, thumbs]);
 
-  const background = snap.note?.canvasSettings.background === '#000000' ? '#000000' : '#ffffff';
-  const pattern = snap.note?.canvasSettings.pattern ?? 'none';
-  const paper: Paper | null = snap.note ? { background, pattern } : null;
+  // The page settings follow the synced note (local edits, the server, another device).
+  const settings = snap.note?.canvasSettings;
+  const paper = useMemo(() => (settings ? paperOf(settings) : null), [settings]);
   useEffect(() => {
-    if (tools.loaded && snap.note) engine.setPaper({ background, pattern });
-  }, [engine, tools.loaded, background, pattern, snap.note]);
+    if (tools.loaded && paper && JSON.stringify(paper) !== JSON.stringify(engine.paper)) engine.setPaper(paper);
+  }, [engine, tools.loaded, paper]);
 
   const makeThumb = useCallback(async () => {
     if (!engine.getState().loaded || !thumbs.take()) return;
-    const url = await renderThumbnail([...engine.elements], engine.paper);
+    const url = await renderThumbnail([...engine.elements], engine.paper, { world: true });
     if (url) sync.queueMeta({ thumb: url });
   }, [engine, sync, thumbs]);
 
@@ -142,13 +151,8 @@ export function useNoteEditor(
     void sync.save();
   }, [engine, makeThumb, sync]);
 
-  const setPaper = useCallback(
-    (next: Paper) => {
-      sync.applyLocal({ canvasSettings: next });
-      thumbs.markDirty();
-    },
-    [sync, thumbs],
-  );
+  /** Paper colour and pattern go through the engine, so they undo like any edit. */
+  const setPaper = useCallback((next: Pick<Paper, 'background' | 'pattern'>) => engine.changePaper(next), [engine]);
 
   return { sync, engine, snap, tools, loaded: tools.loaded, paper, setPaper, prepareToLeave, takeSavedView: () => savedView.take() };
 }

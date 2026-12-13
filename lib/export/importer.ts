@@ -2,6 +2,7 @@
 // malformed, wrong-typed, or oversized payloads are rejected with an error.
 
 import type { CanvasElement, ElementType, NoteDoc } from '@/lib/db/models';
+import { checkNotebook, pickNotebook } from '@/lib/canvas/pages';
 
 export interface ImportedNote {
   title: string;
@@ -66,6 +67,7 @@ interface ValidElement {
   y: number;
   rotation?: number;
   opacity?: number;
+  page?: string;
 }
 
 function validateBase(el: Record<string, unknown>): ValidElement | string {
@@ -93,6 +95,10 @@ function validateBase(el: Record<string, unknown>): ValidElement | string {
       return `element "${el.id}" has invalid opacity`;
     }
     out.opacity = el.opacity;
+  }
+  if (el.page !== undefined) {
+    if (!isStr(el.page) || !el.page || el.page.length > 40) return `element "${el.id}" has an invalid page`;
+    out.page = el.page;
   }
   return out;
 }
@@ -310,9 +316,11 @@ export function validateImport(data: unknown): ValidationResult {
     if (pattern !== undefined && !(isStr(pattern) && ['none', 'dots', 'grid', 'ruled'].includes(pattern))) {
       return fail('Invalid "canvasSettings"');
     }
+    if (checkNotebook(data.canvasSettings)) return fail('Invalid "canvasSettings"');
     note.canvasSettings = {
       background: data.canvasSettings.background as (typeof BACKGROUNDS)[number],
       ...(pattern !== undefined ? { pattern: pattern as 'none' | 'dots' | 'grid' | 'ruled' } : {}),
+      ...pickNotebook(data.canvasSettings),
     };
   }
 

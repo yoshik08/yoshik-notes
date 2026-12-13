@@ -4,6 +4,7 @@ import { useSession } from 'next-auth/react';
 import { useEffect, useState, type ReactNode } from 'react';
 import { Landing } from '@/components/landing/landing';
 import { Wordmark } from '@/components/brand/wordmark';
+import { offlineAccount, rememberAccount } from '@/lib/offline';
 
 function Splash() {
   // Black first; only a slow session check earns a visible "opening" state.
@@ -27,7 +28,11 @@ function Splash() {
 }
 
 export default function AppLayout({ children }: { children: ReactNode }) {
-  const { status } = useSession();
+  const { status, data } = useSession();
+  const email = data?.user?.email;
+  useEffect(() => {
+    if (status === 'authenticated') rememberAccount(email);
+  }, [status, email]);
   const [timedOut, setTimedOut] = useState(false);
 
   // A stalled session check must never leave a blank screen.
@@ -38,6 +43,8 @@ export default function AppLayout({ children }: { children: ReactNode }) {
   }, [status]);
 
   if (status === 'loading' && !timedOut) return <Splash />;
+  // Offline, the session can't be checked: open the notes kept on this device.
+  if (status !== 'authenticated' && offlineAccount()) return <>{children}</>;
   if (status !== 'authenticated') return <Landing sessionTimedOut={timedOut} />;
   return <>{children}</>;
 }

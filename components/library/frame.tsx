@@ -50,9 +50,11 @@ export function Frame({ note, number, index, mode, selecting, selected, localThu
   const frameRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const title = note.title.trim() || 'Untitled';
-  const dark = note.background === '#000000';
+  const notebook = note.layout === 'pages';
+  // A notebook's frame is its first page on the black ground.
+  const dark = note.background === '#000000' || notebook;
   const src = localThumb ?? (note.thumbAt && !imgFailed ? routes.api.thumb(note.id, note.thumbAt) : null);
-  const needsThumb = mode === 'library' && !src && note.elementCount > 0;
+  const needsThumb = mode === 'library' && !src && (note.elementCount > 0 || notebook);
 
   // Notes from the previous app have no preview yet: develop one when on screen.
   useEffect(() => {
@@ -150,6 +152,7 @@ export function Frame({ note, number, index, mode, selecting, selected, localThu
                 '[@media(hover:hover)]:group-hover/frame:brightness-[1.06]',
               )}
               style={{ background: dark ? '#000' : '#fff' }}
+              data-notebook={notebook || undefined}
             >
               {src ? (
                 // eslint-disable-next-line @next/next/no-img-element -- auth-scoped, immutable per version
@@ -194,7 +197,11 @@ export function Frame({ note, number, index, mode, selecting, selected, localThu
             <span>{number}</span>
             <EdgeArrow />
             <span>{mode === 'trash' && note.deletedAt ? `${daysLeft(note.deletedAt)} days left` : shortWhen(note.updatedAt)}</span>
-            {note.elementCount > 0 ? (
+            {notebook ? (
+              <span className="ml-1.5">
+                {note.pageCount ?? 1} {(note.pageCount ?? 1) === 1 ? 'page' : 'pages'}
+              </span>
+            ) : note.elementCount > 0 ? (
               <span className="ml-1.5">
                 {note.elementCount} {note.elementCount === 1 ? 'mark' : 'marks'}
               </span>

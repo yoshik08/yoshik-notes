@@ -5,15 +5,20 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { api } from '@/lib/api';
 import { routes } from '@/lib/routes';
+import { createBody, readNewNotePref } from '@/components/library/new-note-dialog';
 
 // /notes/new makes a note and opens it (also handy as a bookmark or PWA shortcut).
+// /notes/new?notebook=1 makes a notebook with the paper chosen last time.
 export default function NewNotePage() {
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
-    api<{ id: string }>(routes.api.notes(), { method: 'POST', json: { title: 'Untitled' } })
+    const pref = readNewNotePref();
+    const wantsNotebook = new URLSearchParams(window.location.search).has('notebook');
+    const body = wantsNotebook ? createBody(pref.kind === 'notebook' ? pref : { kind: 'notebook', template: 'ruled', pageSize: 'a4', background: '#ffffff' }) : createBody({ kind: 'canvas' });
+    api<{ id: string }>(routes.api.notes(), { method: 'POST', json: body })
       .then(({ id }) => alive && router.replace(routes.note(id)))
       .catch((e: Error) => alive && setError(e.message));
     return () => {

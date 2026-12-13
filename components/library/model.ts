@@ -11,6 +11,9 @@ export interface NoteSummary {
   text: string;
   background: '#ffffff' | '#000000';
   pattern: 'none' | 'dots' | 'grid' | 'ruled';
+  /** Notebooks only. */
+  layout?: 'pages';
+  pageCount?: number;
   thumbAt: number | null;
   deletedAt: string | null;
 }

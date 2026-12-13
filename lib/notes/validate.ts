@@ -28,6 +28,7 @@ export function checkElement(raw: unknown): string | null {
   if (typeof el.type !== 'string' || !TYPES.has(el.type)) return `element ${el.id} has an unknown type`;
   if (!finite(el.x) || !finite(el.y)) return `element ${el.id} has an invalid position`;
   if (!optFinite(el.rotation) || !optFinite(el.opacity)) return `element ${el.id} has invalid rotation/opacity`;
+  if (el.page !== undefined && (typeof el.page !== 'string' || !el.page || el.page.length > 40)) return `element ${el.id} has an invalid page`;
 
   switch (el.type) {
     case 'stroke': {
