@@ -218,6 +218,13 @@
   .pressable:active:not(:disabled) {
     transform: scale(0.96);
   }
+  /* Big tiles in a scrolling grid (the library's frames): on a touch screen the press shows only
+     once the finger stays put, so a scroll that starts on a frame doesn't shrink it and spring back. */
+  @media (hover: none) {
+    .press-late:active:not(:disabled) {
+      transition-delay: 110ms;
+    }
+  }
 
   /* The develop entrance: out of black, like a print in the tray. */
   .develop {

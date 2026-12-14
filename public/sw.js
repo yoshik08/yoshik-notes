@@ -2,7 +2,8 @@
 //
 // - Pages: network first (always the latest deploy when online); a copy of each
 //   page you opened is kept and served when the network is gone.
-// - /_next/static: content-hashed, so cache first, kept for good.
+// - /_next/static: content-hashed, so cache first, kept for good. Icons and the
+//   manifest: from the cache, refreshed in the background (their names don't change).
 // - API calls are never touched: note data has its own offline copy and
 //   journal in IndexedDB (lib/sync).
 
@@ -31,7 +32,10 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-const isStatic = (url) => url.pathname.startsWith(`${BASE}/_next/static/`) || /\.(?:png|svg|ico|woff2?|webmanifest)$/.test(url.pathname) || url.pathname === `${BASE}/manifest.json`;
+// Content-hashed build output never changes under its name; icons and the manifest keep their names
+// across deploys, so they are served from the cache but refreshed behind it.
+const isHashed = (url) => url.pathname.startsWith(`${BASE}/_next/static/`);
+const isStatic = (url) => /\.(?:png|svg|ico|woff2?|webmanifest)$/.test(url.pathname) || url.pathname === `${BASE}/manifest.json`;
 
 function pageKey(url) {
   // One copy per page; query strings (?notebook=1) don't make new pages.
@@ -67,6 +71,21 @@ async function offlinePage(cache) {
   return Response.error();
 }
 
+/** The kept copy now, and a fresh one into the cache behind it (the next load gets that). */
+function staleWhileRevalidate(event, request) {
+  const fresh = fetch(request);
+  const kept = fresh.then((res) => {
+    if (!res.ok || res.type !== 'basic') return;
+    const copy = res.clone(); // now, before the page can start reading the body
+    return caches.open(STATIC_CACHE).then((c) => c.put(request, copy));
+  });
+  event.waitUntil(kept.catch(() => {}));
+  return caches
+    .open(STATIC_CACHE)
+    .then((c) => c.match(request))
+    .then((hit) => hit || fresh);
+}
+
 async function cacheFirst(request) {
   const cache = await caches.open(STATIC_CACHE);
   const hit = await cache.match(request);
@@ -85,8 +104,10 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith(`${BASE}/api/`)) return;
   if (request.mode === 'navigate') {
     event.respondWith(fromNetworkFirst(request, url));
-  } else if (isStatic(url)) {
+  } else if (isHashed(url)) {
     event.respondWith(cacheFirst(request));
+  } else if (isStatic(url)) {
+    event.respondWith(staleWhileRevalidate(event, request));
   }
   // Everything else (RSC payloads, prefetches): straight to the network.
 });

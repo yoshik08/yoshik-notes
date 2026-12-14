@@ -59,3 +59,42 @@ test('without a pencil, a finger draws (phones and finger-only iPads)', async ({
   await touch(cdp, Array.from({ length: 12 }, (_, i) => [[300 + i * 15, 300 + i * 4]]));
   await expect.poll(async () => (await serverElements(context.request, id)).length, { timeout: 8_000 }).toBe(1);
 });
+
+test('two fingers scrolling together move the page without zooming it in and out', async ({ page, context }) => {
+  await signIn(context, { googleId: `scroll-${Date.now()}` });
+  const id = await createNote(context.request, { title: 'Scroll test' });
+  await page.goto(`/notes/${id}`);
+  await expect(zoomLabel(page)).toHaveText('100%');
+  const cdp = await context.newCDPSession(page);
+  await pen(cdp, Array.from({ length: 10 }, (_, i) => [300 + i * 10, 300, 0.5] as [number, number, number]));
+  await expect(page.getByText('Pencil mode')).toBeVisible();
+
+  // A two-finger scroll up the page: the fingers drift apart and together a little, as real ones do.
+  const drift = [0, 6, -4, 9, 3, -6, 11, 5, 14, 8, 15, 15];
+  await touch(cdp, drift.map((d, i) => [[520 - d / 2, 640 - i * 30], [640 + d / 2, 646 - i * 30]] as Array<[number, number]>));
+  await page.waitForTimeout(300);
+  await expect(zoomLabel(page)).toHaveText('100%');
+
+  // A real pinch still zooms.
+  await touch(cdp, Array.from({ length: 12 }, (_, i) => [[540 - i * 12, 420], [640 + i * 12, 420]] as Array<[number, number]>));
+  await expect.poll(async () => parseInt((await zoomLabel(page).textContent()) ?? '0', 10)).toBeGreaterThan(150);
+});
+
+test('a finger whose lift never arrived does not turn the next scroll into a pinch', async ({ page, context }) => {
+  await signIn(context, { googleId: `ghost-${Date.now()}` });
+  const id = await createNote(context.request, { title: 'Ghost touch test' });
+  await page.goto(`/notes/${id}`);
+  await expect(zoomLabel(page)).toHaveText('100%');
+  const cdp = await context.newCDPSession(page);
+  await pen(cdp, Array.from({ length: 10 }, (_, i) => [300 + i * 10, 300, 0.5] as [number, number, number]));
+  await expect(page.getByText('Pencil mode')).toBeVisible();
+
+  // A touch goes down and its pointerup is lost (the app was switched mid-touch, say).
+  await page.locator('canvas').evaluate((c) => {
+    c.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 991, pointerType: 'touch', isPrimary: true, clientX: 200, clientY: 200, bubbles: true }));
+  });
+  // The next one-finger scroll scrolls: nothing pinches against the lost touch.
+  await touch(cdp, Array.from({ length: 12 }, (_, i) => [[600, 560 - i * 30]] as Array<[number, number]>));
+  await page.waitForTimeout(300);
+  await expect(zoomLabel(page)).toHaveText('100%');
+});

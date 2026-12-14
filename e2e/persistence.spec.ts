@@ -2,6 +2,8 @@ import { test, expect, type Page } from '@playwright/test';
 import { signIn, createNote, getNote } from './helpers';
 
 async function drawStroke(page: Page, from: [number, number], to: [number, number]) {
+  // The canvas is on the page (and "visible") before the note is in it; ink drawn then is ignored.
+  await expect(page.locator('canvas').first()).toHaveCSS('opacity', '1');
   const box = (await page.locator('canvas').first().boundingBox())!;
   await page.mouse.move(box.x + from[0], box.y + from[1]);
   await page.mouse.down();

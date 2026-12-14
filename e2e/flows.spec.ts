@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { test, expect } from '@playwright/test';
 import { MongoClient, ObjectId } from 'mongodb';
 import { RUNTIME_FILE } from './env.mjs';
-import { signIn, createNote, drawStroke, serverElements, listNotes } from './helpers';
+import { ORIGIN, signIn, createNote, drawStroke, serverElements, listNotes } from './helpers';
 import { LEGACY_ELEMENTS } from './fixtures';
 
 // The hard rule for this app: create, edit, delete, draw and reload must all
@@ -148,7 +148,7 @@ test('a note saved by the previous app opens, renders, and keeps every untouched
 });
 
 test('drawing offline is kept on the device and synced when the note is opened again online', async ({ browser }) => {
-  const context = await browser.newContext({ baseURL: 'http://localhost:3100', viewport: { width: 1280, height: 800 } });
+  const context = await browser.newContext({ baseURL: ORIGIN, viewport: { width: 1280, height: 800 } });
   await signIn(context, { googleId: `flow-offline-${Date.now()}` });
   const id = await createNote(context.request, { title: 'Offline lecture' });
   const page = await context.newPage();

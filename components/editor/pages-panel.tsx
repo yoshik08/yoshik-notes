@@ -37,17 +37,28 @@ import { cn } from '@/lib/utils';
 
 const THUMB_W = 148;
 
-/** Delete a page, with an undo in the toast (page deletes are rare and big). */
+/**
+ * Delete a page, with an undo in the toast (page deletes are rare and big). The toast's Undo
+ * reverts that delete only: once something newer has been done, it says so instead of undoing that.
+ */
 export function deletePageWithUndo(engine: Engine, i: number) {
   const nb = engine.notebook;
   if (!nb) return;
   if (nb.pages.length === 1) {
-    engine.clearPage(0);
-    toast('Page cleared', { action: { label: 'Undo', onClick: () => engine.undo() }, duration: 6000 });
+    if (!engine.clearPage(0)) return; // nothing on it: nothing to undo either
+    undoToast(engine, 'Page cleared');
     return;
   }
   engine.deletePage(i);
-  toast(`Page ${i + 1} deleted`, { action: { label: 'Undo', onClick: () => engine.undo() }, duration: 6000 });
+  undoToast(engine, `Page ${i + 1} deleted`);
+}
+
+function undoToast(engine: Engine, message: string) {
+  const edit = engine.lastEdit;
+  toast(message, {
+    action: { label: 'Undo', onClick: () => void (engine.undoEdit(edit) || toast('Newer edits came after it: undo those first')) },
+    duration: 6000,
+  });
 }
 
 /** Everything you can do to one page; the same items in the panel and the note menu. */

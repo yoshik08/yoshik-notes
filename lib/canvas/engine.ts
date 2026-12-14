@@ -115,6 +115,24 @@ const TOP_PAD = 76;
 const BOTTOM_PAD = 104;
 const round = (n: number) => Math.round(n * 100) / 100;
 
+// Two fingers: how far (CSS px) they must spread or close before the page zooms, how far they must
+// travel together to be a scroll, and the wider spread that turns a scroll already under way into a zoom.
+const PINCH_ZOOM_PX = 24;
+const PINCH_PAN_PX = 12;
+const PINCH_ZOOM_FROM_PAN_PX = 64;
+
+interface Pinch {
+  /** Finger distance, midpoint and camera the zoom is measured from. */
+  dist: number;
+  mid: { x: number; y: number };
+  cam: Camera;
+  /** Where the fingers landed. */
+  start: { dist: number; mid: { x: number; y: number } };
+  mode: 'unsure' | 'pan' | 'zoom';
+  /** Recent midpoints, for the fling when a scroll ends. */
+  samples: { x: number; y: number; t: number }[];
+}
+
 // ------------------------------------------------------------------ element transforms
 
 function translate(el: CanvasElement, dx: number, dy: number): CanvasElement {
@@ -212,7 +230,12 @@ export class Engine {
 
   private gesture: Gesture | null = null;
   private touches = new Map<number, { x: number; y: number }>();
-  private pinch: { dist: number; mid: { x: number; y: number }; cam: Camera } | null = null;
+  /**
+   * Two fingers on the page. `mode` starts 'unsure' and settles on 'pan' (fingers move together: a
+   * scroll, zoom never changes) or 'zoom' (fingers spread or close past a threshold), so the small
+   * drift between two scrolling fingers never zooms the page in and out.
+   */
+  private pinch: Pinch | null = null;
   private hover: { x: number; y: number } | null = null;
   private spaceHeld = false;
 
@@ -492,6 +515,18 @@ export class Engine {
     this.report(entry, 'back');
   }
 
+  /** The newest edit on the undo stack: a token for undoing that edit, and only that one, later. */
+  get lastEdit(): object | null {
+    return this.undoStack.at(-1) ?? null;
+  }
+
+  /** Undo `edit` if nothing has been done since (an Undo button in a toast). False when it can't. */
+  undoEdit(edit: object | null): boolean {
+    if (!edit || this.undoStack.at(-1) !== edit) return false;
+    this.undo();
+    return true;
+  }
+
   redo() {
     this.cancelGesture();
     const entry = this.redoStack.pop();
@@ -547,14 +582,20 @@ export class Engine {
   deletePage(i: number) {
     const nb = this.notebook;
     if (!nb || !nb.pages[i]) return;
-    if (nb.pages.length === 1) return this.clearPage(0);
+    if (nb.pages.length === 1) {
+      this.clearPage(0);
+      return;
+    }
     const remove = this.idsOnPage(i);
     this.commit({ remove }, [], this.pagesWith(nb.pages.filter((_, k) => k !== i)));
   }
 
-  clearPage(i: number) {
+  /** Remove every mark on page i (undoable). False when the page was already empty. */
+  clearPage(i: number): boolean {
     const remove = this.idsOnPage(i);
-    if (remove.length) this.commit({ remove }, []);
+    if (!remove.length) return false;
+    this.commit({ remove }, []);
+    return true;
   }
 
   movePage(from: number, to: number) {
@@ -847,7 +888,11 @@ export class Engine {
       this.hooks.onPencilDetected?.();
     }
     if (e.pointerType === 'touch') {
+      if (e.isPrimary && this.touches.size) this.forgetTouches();
       this.touches.set(e.pointerId, p);
+      // While the pencil (or a mouse) is drawing, fingers and the palm never pinch or throw the ink away.
+      const g = this.gesture;
+      if (g && !this.touches.has(g.pointerId) && g.kind !== 'pan') return;
       if (this.touches.size === 2) {
         // Two fingers always navigate; a stroke the first finger began is discarded.
         this.cancelGesture();
@@ -855,6 +900,8 @@ export class Engine {
         return;
       }
       if (this.touches.size > 2) return;
+    } else if (this.pinch) {
+      return; // the pencil waits until the fingers are off the page
     }
     // Notebooks: the "Add page" tile under the last page (a tap; a drag still scrolls).
     if (!this.gesture && (e.pointerType !== 'mouse' || e.button === 0) && this.inAddTile(this.toWorld(p))) {
@@ -1096,8 +1143,10 @@ export class Engine {
     const p = this.local(e);
     const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.h : 1;
     if (e.ctrlKey || e.metaKey) {
-      // Trackpad pinch arrives as ctrl+wheel; mouse wheels with ctrl zoom too.
-      const factor = Math.exp(-e.deltaY * unit * (e.deltaMode ? 0.003 : 0.0095));
+      // Trackpad pinch arrives as ctrl+wheel; mouse wheels with ctrl zoom too. A wheel notch is
+      // ~100px in one event: capped, so it steps about 25% instead of jumping 2.6x.
+      const dy = Math.max(-24, Math.min(24, e.deltaY * unit * (e.deltaMode ? 0.32 : 1)));
+      const factor = Math.exp(-dy * 0.0095);
       this.setCam(zoomAround(this.cam, p.x, p.y, factor, this.w, this.h));
     } else {
       const dx = (e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX) * unit;
@@ -1117,9 +1166,26 @@ export class Engine {
     this.set({ panning: true });
   }
 
+  /**
+   * A first finger is down (isPrimary: no other touch is active), yet touches are still on record:
+   * their pointerup never came (the app was switched mid-touch, a system gesture took them). Forget
+   * them, or this finger would pinch against a ghost and every scroll would zoom the page in and out.
+   */
+  private forgetTouches() {
+    const g = this.gesture;
+    if (g && this.touches.has(g.pointerId)) this.cancelGesture();
+    this.touches.clear();
+    if (this.pinch) {
+      this.pinch = null;
+      this.set({ panning: this.spaceHeld });
+    }
+  }
+
   private startPinch() {
     const [a, b] = [...this.touches.values()];
-    this.pinch = { dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, cam: { ...this.cam } };
+    const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+    const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    this.pinch = { dist, mid, cam: { ...this.cam }, start: { dist, mid }, mode: 'unsure', samples: [{ ...mid, t: performance.now() }] };
     this.set({ panning: true });
   }
 
@@ -1128,16 +1194,45 @@ export class Engine {
     const [a, b] = [...this.touches.values()];
     const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
     const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-    const zoom = rubberZoom(pinch.cam.zoom * (dist / pinch.dist));
+    const now = performance.now();
+    pinch.samples.push({ ...mid, t: now });
+    while (pinch.samples.length > 2 && now - pinch.samples[0].t > 90) pinch.samples.shift();
+    // Decide what the fingers mean. Spreading or closing them clearly zooms; moving them together
+    // pans. Once panning, it takes a much wider spread to start zooming (fingers drift on a long scroll).
+    const spread = Math.abs(dist - pinch.start.dist);
+    const travel = Math.hypot(mid.x - pinch.start.mid.x, mid.y - pinch.start.mid.y);
+    if (pinch.mode === 'unsure') {
+      if (spread > PINCH_ZOOM_PX) this.zoomFrom(pinch, dist, mid);
+      else if (travel > PINCH_PAN_PX) pinch.mode = 'pan';
+    } else if (pinch.mode === 'pan' && spread > PINCH_ZOOM_FROM_PAN_PX) {
+      this.zoomFrom(pinch, dist, mid);
+    }
+    const zoom = pinch.mode === 'zoom' ? rubberZoom(pinch.cam.zoom * (dist / pinch.dist)) : pinch.cam.zoom;
     // Keep the world point under the starting midpoint under the fingers.
     const anchor = screenToWorld(pinch.cam, pinch.mid.x, pinch.mid.y, this.w, this.h);
     this.setCam({ zoom, x: anchor.x - (mid.x - this.w / 2) / zoom, y: anchor.y - (mid.y - this.h / 2) / zoom });
   }
 
+  /** Start zooming from where the fingers are now, so the zoom grows from 1x instead of jumping. */
+  private zoomFrom(pinch: Pinch, dist: number, mid: { x: number; y: number }) {
+    pinch.mode = 'zoom';
+    pinch.dist = dist;
+    pinch.mid = mid;
+    pinch.cam = { ...this.cam };
+  }
+
   private endPinch() {
+    const pinch = this.pinch;
     this.pinch = null;
     this.gesture = null;
     this.set({ panning: this.spaceHeld });
+    // A two-finger scroll carries on like a one-finger one; a zoom just settles.
+    const s = pinch?.samples ?? [];
+    if (pinch && pinch.mode !== 'zoom' && s.length >= 2) {
+      const a = s[0], b = s[s.length - 1];
+      const dt = Math.max(1, b.t - a.t);
+      if (performance.now() - b.t < 60) this.motion.fling((b.x - a.x) / dt, (b.y - a.y) / dt);
+    }
     const z = this.cam.zoom;
     if (z > MAX_ZOOM || z < MIN_ZOOM) {
       const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z));

@@ -121,6 +121,24 @@ test('pages: write, add, move, duplicate, delete with undo, template; ink stays 
   await expect.poll(async () => (await note(context.request, id)).elements.length, { timeout: 8_000 }).toBe(3);
   expect((await note(context.request, id)).canvasSettings.pages!.map((p) => p.id)).toEqual([p1, copyPage, p2]);
 
+  // The toast's Undo reverts the delete only: with a newer edit on top, it leaves that edit alone.
+  await panel.getByRole('button', { name: 'Actions for page 2' }).click();
+  await page.getByRole('menuitem', { name: 'Delete page' }).click();
+  await expect.poll(async () => (await note(context.request, id)).canvasSettings.pages!.length, { timeout: 8_000 }).toBe(2);
+  await panel.getByRole('button', { name: 'Actions for page 1' }).click();
+  await page.getByRole('menuitem', { name: 'Template' }).click();
+  await page.getByRole('menuitemradio', { name: 'Dots' }).click();
+  await expect.poll(async () => (await note(context.request, id)).canvasSettings.pages![0].template, { timeout: 8_000 }).toBe('dots');
+  await page.locator('[data-sonner-toast]').filter({ hasText: 'Page 2 deleted' }).getByRole('button', { name: 'Undo' }).click();
+  await expect(page.locator('[data-sonner-toast]').filter({ hasText: 'Newer edits came after it' })).toBeVisible();
+  await page.waitForTimeout(800);
+  expect((await note(context.request, id)).canvasSettings.pages!.map((p) => p.template)).toEqual(['dots', 'grid']);
+  // Undoing in order still gets everything back.
+  await page.keyboard.press('Control+z');
+  await page.keyboard.press('Control+z');
+  await expect.poll(async () => (await note(context.request, id)).canvasSettings.pages!.map((p) => p.id), { timeout: 8_000 }).toEqual([p1, copyPage, p2]);
+  expect((await note(context.request, id)).canvasSettings.pages![0].template).toBe('ruled');
+
   // Tapping a page in the panel goes there.
   await panel.getByRole('button', { name: 'Page 3', exact: true }).click();
   await expect(pill(page)).toHaveText(/3\s*\/ 3/);

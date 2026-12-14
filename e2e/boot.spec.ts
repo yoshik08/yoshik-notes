@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { APP_PORT } from './env.mjs';
 
 // Regression test for the Nov 2026 blank page: the app must boot through the
 // /notes proxy prefix on cold load and on reload, with every asset loading.
@@ -49,7 +50,7 @@ test('if app scripts fail to load, a real error with reload is shown instead of 
 
 test('direct access without the proxy uses the same /notes URLs', async ({ page }) => {
   const seen = watch(page);
-  await page.goto('http://localhost:3101/notes', { waitUntil: 'load' });
+  await page.goto(`http://localhost:${APP_PORT}/notes`, { waitUntil: 'load' });
   await expectBooted(page);
   expect(seen.failures).toEqual([]);
   expect(seen.consoleErrors).toEqual([]);

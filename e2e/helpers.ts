@@ -1,5 +1,5 @@
 import { encode } from 'next-auth/jwt';
-import type { BrowserContext, APIRequestContext } from '@playwright/test';
+import { expect, type BrowserContext, type APIRequestContext } from '@playwright/test';
 import { E2E_SECRET, SESSION_COOKIE, PROXY_PORT } from './env.mjs';
 
 export const ORIGIN = `http://localhost:${PROXY_PORT}`;
@@ -50,6 +50,8 @@ export async function listNotes(request: APIRequestContext) {
 
 /** Drag a stroke across the note canvas with the mouse (canvas-relative points). */
 export async function drawStroke(page: import('@playwright/test').Page, from: [number, number], to: [number, number], steps = 12) {
+  // The canvas is on the page (and "visible") before the note is in it; ink drawn then is ignored.
+  await expect(page.locator('canvas').first()).toHaveCSS('opacity', '1');
   const box = (await page.locator('canvas').first().boundingBox())!;
   await page.mouse.move(box.x + from[0], box.y + from[1]);
   await page.mouse.down();

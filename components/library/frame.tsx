@@ -140,7 +140,7 @@ export function Frame({ note, number, index, mode, selecting, selected, localThu
             aria-label={selecting ? `${selected ? 'Unmark' : 'Mark'} ${title}` : `Open ${title}`}
             role={selecting ? 'button' : undefined}
             aria-pressed={selecting ? selected : undefined}
-            className="pressable relative block rounded-[4px] outline-offset-4"
+            className="pressable press-late relative block rounded-[4px] outline-offset-4"
           >
             <div
               ref={frameRef}
